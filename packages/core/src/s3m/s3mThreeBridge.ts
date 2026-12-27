@@ -18,6 +18,10 @@ export {
   type LeafSprite,
 } from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBlockParser.js';
 export {
+  decodeScale,
+  decodeRotation,
+} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/GaussianSplat.js';
+export {
   assembleTileGeometry,
   type AssembleOptions,
   type PrimitiveData,

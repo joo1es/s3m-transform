@@ -7,9 +7,14 @@ import {
   HttpReadTileFS,
   convertS3mTo3dTiles,
   createTranslator,
+  exportS3mToGlb,
   inspectS3mDataset,
   parseRoiGeoJson,
+  parseS3mdAttributes,
   resolveLocale,
+  verify3dTilesOutput,
+  writeAuditReports,
+  type AttributeTableMap,
   type BakeMode,
   type DiagnosticRecord,
   type ErrorPolicy,
@@ -38,13 +43,17 @@ export function formatCliHelp(locale: Locale): string {
     tr('cli.help.usage'),
     '',
     `  inspect <input.scp|url>           ${tr('ui.panel.inspector')}`,
-    `  --to <3dtiles|3tz>                ${tr('cli.help.to')}`,
+    `  --to <3dtiles|3tz|glb>            ${tr('cli.help.to')}`,
+    `  --smid <id>                       Extract single feature/building SmID (with --to glb)`,
+    `  --s3md <path>                     Attach .s3md / JSON attribute table into EXT_structural_metadata`,
     `  --texture <webp|png|jpeg|ktx2-uastc|ktx2-etc1s>`,
     `  --mesh <none|quantize|meshopt>    Geometry compression (default: none)`,
     `  --bake-mode <auto|occlusion|bake-diffuse>`,
     `  --height-offset <meters>          Vertical datum offset`,
     `  --roi <geojson-path|minLon,minLat,maxLon,maxLat>`,
     `  --on-error <fail|skip|repair>     Dirty-data error policy (default: repair)`,
+    `  --concurrency <n>                 Bounded tile concurrency (default: 4)`,
+    `  --resume                          Resume interrupted job using .s3m-transform.state.json`,
     `  --token <token>                   Optional iServer auth token for HTTP URLs`,
     `  --format <text|json>              Output format`,
     `  --verify                          ${tr('cli.help.verify')}`,
@@ -55,6 +64,8 @@ export function formatCliHelp(locale: Locale): string {
 
 const VALUE_FLAGS = new Set([
   '--to',
+  '--smid',
+  '--s3md',
   '--texture',
   '--quality',
   '--mesh',
@@ -62,6 +73,7 @@ const VALUE_FLAGS = new Set([
   '--height-offset',
   '--roi',
   '--on-error',
+  '--concurrency',
   '--token',
   '--lang',
   '--format',
@@ -150,28 +162,77 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return 1;
   }
 
-  const toFormat = (getFlagValue(argv, '--to') ?? (outputPath.toLowerCase().endsWith('.3tz') ? '3tz' : '3dtiles')).toLowerCase();
+  const toFormat = (
+    getFlagValue(argv, '--to') ??
+    (outputPath.toLowerCase().endsWith('.3tz')
+      ? '3tz'
+      : outputPath.toLowerCase().endsWith('.glb')
+        ? 'glb'
+        : '3dtiles')
+  ).toLowerCase();
   const textureFormat = (getFlagValue(argv, '--texture') ?? 'webp') as TargetTextureFormat;
   const quality = Number(getFlagValue(argv, '--quality') ?? '90');
   const bakeMode = (getFlagValue(argv, '--bake-mode') ?? 'auto') as BakeMode;
   const meshCompression = (getFlagValue(argv, '--mesh') ?? 'none') as MeshCompressionMode;
   const errorPolicy = (getFlagValue(argv, '--on-error') ?? 'repair') as ErrorPolicy;
   const heightOffset = Number(getFlagValue(argv, '--height-offset') ?? '0');
-  const roi = await loadRoi(getFlagValue(argv, '--roi'));
-
-  if (format === 'text') {
-    console.log(tr('cli.status.starting', { direction: toFormat === '3tz' ? 'S3M -> 3D Tiles 1.1 (.3tz)' : 'S3M -> 3D Tiles 1.1' }));
+  const concurrency = Number(getFlagValue(argv, '--concurrency') ?? '4');
+  const resume = argv.includes('--resume');
+  const verify = argv.includes('--verify');
+  const rawSmid = getFlagValue(argv, '--smid');
+  const smidFilter = rawSmid !== undefined && Number.isFinite(Number(rawSmid)) ? Number(rawSmid) : undefined;
+  const rawS3md = getFlagValue(argv, '--s3md');
+  let attributeTable: AttributeTableMap | undefined;
+  if (rawS3md) {
+    const s3mdBuf = await readFile(path.resolve(rawS3md));
+    attributeTable = parseS3mdAttributes(
+      new Uint8Array(s3mdBuf.buffer, s3mdBuf.byteOffset, s3mdBuf.byteLength),
+      (d) => new Uint8Array(inflateSync(d)),
+    );
   }
+  const roi = await loadRoi(getFlagValue(argv, '--roi'));
 
   const { inputFs, configRel } = openInputFs(inputPath, token);
   const absOutput = path.resolve(outputPath);
-  const archiveFs = toFormat === '3tz' ? new Archive3tzTileFS() : null;
-  const outputFs: TileFS = archiveFs ?? new NodeTileFS(absOutput);
   const codecWarnings: DiagnosticRecord[] = [];
   const codec = new SharpImageCodec({
     locale,
     onWarning: (d) => codecWarnings.push(d),
   });
+
+  if (toFormat === 'glb') {
+    if (format === 'text') {
+      console.log(tr('cli.status.starting', { direction: smidFilter !== undefined ? `S3M -> GLB (SmID=${smidFilter})` : 'S3M -> GLB' }));
+    }
+    const glbSummary = await exportS3mToGlb({
+      inputFs,
+      configPath: configRel,
+      imageCodec: codec,
+      inflate: (data) => new Uint8Array(inflateSync(data)),
+      textureFormat,
+      textureQuality: Number.isFinite(quality) ? quality : 90,
+      bakeMode,
+      meshCompression,
+      ...(smidFilter !== undefined ? { smidFilter } : {}),
+      ...(attributeTable ? { attributeTable } : {}),
+    });
+    const outFile = absOutput.toLowerCase().endsWith('.glb') ? absOutput : `${absOutput}.glb`;
+    await mkdir(path.dirname(outFile), { recursive: true });
+    await writeFile(outFile, glbSummary.glb);
+    if (format === 'json') {
+      console.log(JSON.stringify({ ...glbSummary, glb: undefined, outputFile: outFile, byteLength: glbSummary.glb.byteLength }, null, 2));
+    } else {
+      console.log(`Exported ${outFile} (${(glbSummary.glb.byteLength / 1024).toFixed(1)} KB, ${glbSummary.totalTriangles} tris, ${glbSummary.totalPoints} pts)`);
+    }
+    return 0;
+  }
+
+  if (format === 'text') {
+    console.log(tr('cli.status.starting', { direction: toFormat === '3tz' ? 'S3M -> 3D Tiles 1.1 (.3tz)' : 'S3M -> 3D Tiles 1.1' }));
+  }
+
+  const archiveFs = toFormat === '3tz' ? new Archive3tzTileFS() : null;
+  const outputFs: TileFS = archiveFs ?? new NodeTileFS(absOutput);
 
   const summary = await convertS3mTo3dTiles({
     inputFs,
@@ -186,8 +247,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     meshCompression,
     errorPolicy,
     heightOffset: Number.isFinite(heightOffset) ? heightOffset : 0,
+    concurrency: Number.isFinite(concurrency) ? concurrency : 4,
+    resume,
+    ...(attributeTable ? { attributeTable } : {}),
     ...(roi ? { roi } : {}),
   });
+
+  let verifyReport = null;
+  if (verify) {
+    verifyReport = await verify3dTilesOutput({ outputFs, summary, locale });
+    await writeAuditReports(outputFs, verifyReport, locale);
+  }
 
   if (archiveFs) {
     const outFile = absOutput.toLowerCase().endsWith('.3tz') ? absOutput : `${absOutput}.3tz`;
@@ -202,6 +272,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       JSON.stringify(
         {
           tilesConverted: summary.tilesConverted,
+          tilesResumed: summary.tilesResumed,
           tilesMissing: summary.tilesMissing,
           tilesPrunedByRoi: summary.tilesPrunedByRoi,
           externalSubtreesWritten: summary.externalSubtreesWritten,
@@ -214,6 +285,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           uniqueSmIds: summary.uniqueSmIds.length,
           elapsedMs: summary.elapsedMs,
           warnings: allWarnings,
+          ...(verifyReport ? { verify: { passed: verifyReport.passed, gltfErrors: verifyReport.totalGltfErrors, schemaErrors: verifyReport.schemaErrors } } : {}),
         },
         null,
         2,
@@ -222,7 +294,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   } else {
     console.log(
       tr('cli.status.completed', {
-        tiles: summary.tilesConverted,
+        tiles: summary.tilesConverted + summary.tilesResumed,
         elapsedSec: (summary.elapsedMs / 1000).toFixed(2),
         ratio: '1.00',
       }),
@@ -230,12 +302,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     console.log(
       `  Triangles: ${summary.totalTriangles} | Instanced: ${summary.totalInstancedMeshes} (${summary.totalInstances} inst) | Sub-Atlas Splits: ${summary.totalSubAtlasSplits} | Textures: ${summary.totalTexturesEncoded} | SmIDs: ${summary.uniqueSmIds.length}`,
     );
+    if (verifyReport) {
+      console.log(
+        `  [${tr('ui.panel.report')}] ${verifyReport.passed ? 'PASS' : 'FAIL'} | glTF Errors: ${verifyReport.totalGltfErrors} | Schema Errors: ${verifyReport.schemaErrors} | OBB Max Dev: ${verifyReport.maxObbDeviationCm.toFixed(2)} cm`,
+      );
+    }
     for (const w of allWarnings) {
       console.log(`  [${w.severity.toUpperCase()} ${w.code}] ${w.message}`);
     }
   }
 
-  return 0;
+  return verifyReport && !verifyReport.passed ? 2 : 0;
 }
 
 if (import.meta.main) {

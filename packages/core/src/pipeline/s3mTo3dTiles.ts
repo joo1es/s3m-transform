@@ -13,7 +13,9 @@ import {
   type Mat4,
   type ObbBox,
 } from '../math/index.ts';
+import type { AttributeTableMap } from '../s3m/attributes.ts';
 import { parseS3mBlockWithExternalAtlases } from '../s3m/blockAdapter.ts';
+import { runWithConcurrency } from './concurrency.ts';
 import {
   parseS3MB,
   type InflateFn,
@@ -66,12 +68,18 @@ export interface ConvertS3mTo3dTilesOptions {
   readonly roi?: SpatialRoi;
   /** Split subtrees into external sub-tileset.json files when node count exceeds this threshold (default 5000). */
   readonly maxTilesPerTileset?: number;
+  /** Optional `.s3md` / REST feature attribute table embedded via `EXT_structural_metadata`. */
+  readonly attributeTable?: AttributeTableMap;
+  /** Bounded child-tile conversion concurrency (default 4). */
+  readonly concurrency?: number;
+  /** Resume interrupted conversions using `.s3m-transform.state.json` checkpoint manifest. */
+  readonly resume?: boolean;
   readonly onProgress?: (event: ConversionProgressEvent) => void;
 }
 
 export interface ConversionProgressEvent {
   readonly tilePath: string;
-  readonly status: 'converted' | 'missing' | 'skipped';
+  readonly status: 'converted' | 'resumed' | 'missing' | 'skipped';
   readonly convertedCount: number;
   readonly triangles: number;
 }
@@ -80,6 +88,7 @@ export interface ConversionSummary {
   readonly inspection: DatasetInspectionReport;
   readonly tileset: TilesetJson;
   readonly tilesConverted: number;
+  readonly tilesResumed: number;
   readonly tilesMissing: readonly string[];
   readonly tilesPrunedByRoi: number;
   readonly externalSubtreesWritten: number;
@@ -137,6 +146,40 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
   const errorPolicy: ErrorPolicy = options.errorPolicy ?? 'repair';
   const heightOffset = options.heightOffset ?? 0;
   const maxTilesPerTileset = options.maxTilesPerTileset ?? 5000;
+  const concurrency = Math.max(1, options.concurrency ?? 4);
+  const resumeEnabled = options.resume === true;
+
+  interface CheckpointTileRecord {
+    readonly outUri: string;
+    readonly enuBounds: ObbBox | null;
+    readonly triangleCount: number;
+    readonly vertexCount: number;
+    readonly instancedMeshes: number;
+    readonly totalInstances: number;
+    readonly smIds: readonly number[];
+    readonly childPaths: readonly string[];
+    readonly tileGeometricError: number;
+    readonly pageLodObbs: readonly ObbBox[];
+  }
+  interface CheckpointState {
+    version: 1;
+    completed: Record<string, CheckpointTileRecord>;
+  }
+  const STATE_FILE = '.s3m-transform.state.json';
+  const checkpoint: CheckpointState = { version: 1, completed: {} };
+  if (resumeEnabled) {
+    try {
+      const stateText = await options.outputFs.readText(STATE_FILE);
+      if (stateText) {
+        const parsedState = JSON.parse(stateText) as CheckpointState;
+        if (parsedState && parsedState.completed && typeof parsedState.completed === 'object') {
+          Object.assign(checkpoint.completed, parsedState.completed);
+        }
+      }
+    } catch {
+      // Ignore corrupt checkpoint and rebuild cleanly
+    }
+  }
 
   const inspection = await inspectS3mDataset(options.inputFs, options.configPath, {
     locale,
@@ -161,6 +204,7 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
   const texblockCache = new Map<string, S3MBlockAtlasImage[] | null>();
 
   let tilesConverted = 0;
+  let tilesResumed = 0;
   let tilesPrunedByRoi = 0;
   let totalTriangles = 0;
   let totalVertices = 0;
@@ -179,6 +223,60 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
     const normPath = normalizeS3mTilePath(tileRelPath);
     if (visited.has(normPath)) return null;
     visited.add(normPath);
+
+    // Fast --resume checkpoint hit if output GLB already exists
+    if (resumeEnabled) {
+      const cached = checkpoint.completed[normPath];
+      if (cached) {
+        const exists = options.outputFs.exists
+          ? await options.outputFs.exists(cached.outUri)
+          : (await options.outputFs.readBytes(cached.outUri)) !== null;
+        if (exists) {
+          tilesResumed++;
+          totalTriangles += cached.triangleCount;
+          totalVertices += cached.vertexCount;
+          totalInstancedMeshes += cached.instancedMeshes;
+          totalInstances += cached.totalInstances;
+          for (const id of cached.smIds) allSmIds.add(id);
+
+          options.onProgress?.({
+            tilePath: normPath,
+            status: 'resumed',
+            convertedCount: tilesConverted + tilesResumed,
+            triangles: cached.triangleCount,
+          });
+
+          const childResults = await runWithConcurrency(cached.childPaths, concurrency, processTile);
+          const childNodes: TilesetNodeJson[] = [];
+          const childBoxes: ObbBox[] = [];
+          for (const c of childResults) {
+            if (c) {
+              childNodes.push(c.node);
+              childBoxes.push(c.box);
+            }
+          }
+          const candidateBoxes: ObbBox[] = [];
+          if (cached.enuBounds) candidateBoxes.push(cached.enuBounds);
+          else if (cached.pageLodObbs.length > 0) candidateBoxes.push(...cached.pageLodObbs);
+          candidateBoxes.push(...childBoxes);
+          const finalBox: ObbBox =
+            candidateBoxes.length > 0
+              ? candidateBoxes.length === 1
+                ? candidateBoxes[0]!
+                : mergeObbs(candidateBoxes)
+              : obbFromMinMax([-1, -1, -1], [1, 1, 1]);
+          return {
+            node: {
+              boundingVolume: { box: Array.from(finalBox) },
+              geometricError: childNodes.length > 0 ? cached.tileGeometricError : 0,
+              content: { uri: cached.outUri },
+              ...(childNodes.length > 0 ? { children: childNodes } : {}),
+            },
+            box: finalBox,
+          };
+        }
+      }
+    }
 
     const bytes = await options.inputFs.readBytes(normPath);
     if (!bytes) {
@@ -235,6 +333,7 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
         ...(options.textureQuality !== undefined ? { textureQuality: options.textureQuality } : {}),
         ...(options.bakeMode ? { bakeMode: options.bakeMode } : {}),
         ...(options.meshCompression ? { meshCompression: options.meshCompression } : {}),
+        ...(options.attributeTable ? { attributeTable: options.attributeTable } : {}),
         errorPolicy,
       });
     } catch (err) {
@@ -292,8 +391,7 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
     });
 
     const tileDir = dirnameRelPath(normPath);
-    const childNodes: TilesetNodeJson[] = [];
-    const childBoxes: ObbBox[] = [];
+    const childPaths: string[] = [];
     const pageLodObbs: ObbBox[] = [];
     let tileGeometricError = 0;
 
@@ -312,12 +410,7 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
 
       const rawChild = pageLod.childTile?.trim();
       if (rawChild) {
-        const childPath = joinRelPath(tileDir, rawChild);
-        const childBuilt = await processTile(childPath);
-        if (childBuilt) {
-          childNodes.push(childBuilt.node);
-          childBoxes.push(childBuilt.box);
-        }
+        childPaths.push(joinRelPath(tileDir, rawChild));
         const rm = pageLod.rangeMode === 0 || pageLod.rangeMode === 2 ? pageLod.rangeMode : 1;
         const radius =
           pageLod.boundingSphere?.radius > 0
@@ -331,6 +424,29 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
           radius,
         });
         if (ge > tileGeometricError) tileGeometricError = ge;
+      }
+    }
+
+    checkpoint.completed[normPath] = {
+      outUri,
+      enuBounds: glbRes.enuBounds,
+      triangleCount: glbRes.triangleCount,
+      vertexCount: glbRes.vertexCount,
+      instancedMeshes: glbRes.instancedMeshes,
+      totalInstances: glbRes.totalInstances,
+      smIds: glbRes.smIds,
+      childPaths,
+      tileGeometricError,
+      pageLodObbs,
+    };
+
+    const childBuiltList = await runWithConcurrency(childPaths, concurrency, processTile);
+    const childNodes: TilesetNodeJson[] = [];
+    const childBoxes: ObbBox[] = [];
+    for (const childBuilt of childBuiltList) {
+      if (childBuilt) {
+        childNodes.push(childBuilt.node);
+        childBoxes.push(childBuilt.box);
       }
     }
 
@@ -440,11 +556,15 @@ export async function convertS3mTo3dTiles(options: ConvertS3mTo3dTilesOptions): 
   };
 
   await options.outputFs.writeText('tileset.json', `${JSON.stringify(tileset, null, 2)}\n`);
+  if (resumeEnabled) {
+    await options.outputFs.writeText(STATE_FILE, `${JSON.stringify(checkpoint, null, 2)}\n`);
+  }
 
   return {
     inspection,
     tileset,
     tilesConverted,
+    tilesResumed,
     tilesMissing,
     tilesPrunedByRoi,
     externalSubtreesWritten,

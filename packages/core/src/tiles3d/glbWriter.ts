@@ -1,7 +1,8 @@
-import { Document, WebIO, type Material, type Texture, type TypedArray } from '@gltf-transform/core';
+import { Document, Primitive, WebIO, type Material, type Texture, type TypedArray } from '@gltf-transform/core';
 import {
   EXTMeshGPUInstancing,
   EXTMeshoptCompression,
+  EXTTextureWebP,
   KHRMeshQuantization,
   KHRTextureBasisu,
 } from '@gltf-transform/extensions';
@@ -30,15 +31,19 @@ import {
   type ObbBox,
   type Vec3,
 } from '../math/index.ts';
+import type { AttributeTableMap } from '../s3m/attributes.ts';
 import { parseS3mMaterials, type S3mMaterialInfo } from '../s3m/materials.ts';
 import {
   assembleTileGeometry,
+  decodeRotation,
+  decodeScale,
   decodeTextureData,
   type ParsedTile,
   type PlainAttribute,
   type PrimitiveData,
   type S3MTexture,
 } from '../s3m/s3mThreeBridge.ts';
+import { attachStructuralMetadataToGlb } from './metadataExt.ts';
 import { splitTrianglesByTexCoordZ, type SubTileSpec } from '../transforms/subAtlas.ts';
 
 export type BakeMode = 'auto' | 'occlusion' | 'bake-diffuse';
@@ -51,6 +56,10 @@ export interface TileGlbOptions {
   readonly bakeMode?: BakeMode;
   readonly meshCompression?: MeshCompressionMode;
   readonly errorPolicy?: ErrorPolicy;
+  /** Optional `.s3md` / REST attribute table to embed via `EXT_structural_metadata`. */
+  readonly attributeTable?: AttributeTableMap;
+  /** Optional SmID filter: keep only triangles/instances matching this SmID. */
+  readonly smidFilter?: number;
   /** Threshold distance (m) above which RTC local centering is applied (default 100m). */
   readonly rtcThresholdMeters?: number;
 }
@@ -59,6 +68,7 @@ export interface TileGlbResult {
   readonly glb: Uint8Array;
   readonly enuBounds: ObbBox | null;
   readonly triangleCount: number;
+  readonly pointCount: number;
   readonly vertexCount: number;
   readonly instancedMeshes: number;
   readonly totalInstances: number;
@@ -191,6 +201,47 @@ function uvsAlignedUnitRange(uv0: Float32Array | undefined, uv1: Float32Array | 
     if (a < -0.02 || a > 1.02 || Math.abs(a - b) > 0.02) return false;
   }
   return true;
+}
+
+function resolveVertexSmIds(
+  pickInfo: Record<number, { batchId?: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }> | undefined,
+  rawBatchIds: Float32Array | undefined,
+  vertexCount: number,
+): Float32Array | undefined {
+  if (!pickInfo && !rawBatchIds) return undefined;
+  const batchToSmid = new Map<number, number>();
+  let hasSegments = false;
+  if (pickInfo) {
+    for (const [key, entry] of Object.entries(pickInfo)) {
+      const smid = Number(key);
+      if (!Number.isFinite(smid)) continue;
+      if (entry?.batchId !== undefined) batchToSmid.set(entry.batchId, smid);
+      if (entry?.segments && entry.segments.length > 0) hasSegments = true;
+    }
+  }
+  const hasRawValid = !!rawBatchIds && rawBatchIds.some((v) => v >= 0);
+  if (hasRawValid && rawBatchIds) {
+    if (batchToSmid.size === 0) return rawBatchIds;
+    const out = new Float32Array(rawBatchIds.length);
+    for (let i = 0; i < rawBatchIds.length; i++) {
+      const b = Math.round(rawBatchIds[i]!);
+      out[i] = b >= 0 ? (batchToSmid.get(b) ?? b) : -1;
+    }
+    return out;
+  }
+  if (hasSegments && pickInfo) {
+    const out = new Float32Array(vertexCount).fill(-1);
+    for (const [key, entry] of Object.entries(pickInfo)) {
+      const smid = Number(key);
+      if (!Number.isFinite(smid) || !entry?.segments) continue;
+      for (const seg of entry.segments) {
+        const end = Math.min(vertexCount, seg.vertexOffset + seg.vertexCount);
+        for (let i = Math.max(0, seg.vertexOffset); i < end; i++) out[i] = smid;
+      }
+    }
+    return out;
+  }
+  return rawBatchIds;
 }
 
 /**
@@ -343,13 +394,82 @@ export async function convertS3mTileToGlb(
     if (z > enuMaxZ) enuMaxZ = z;
   };
 
+  interface PointPrep {
+    readonly prim: PrimitiveData;
+    readonly posYUpF64: Float64Array;
+    readonly colors?: Float32Array;
+    readonly batchIds?: Float32Array;
+    readonly splatScales?: Float32Array;
+    readonly splatRotations?: Float32Array;
+    readonly splatOpacities?: Float32Array;
+  }
+
   const staticPreps: StaticPrep[] = [];
   const instancedPreps: InstancedPrep[] = [];
+  const pointPreps: PointPrep[] = [];
   const smIdSet = new Set<number>();
   let repairedPrimitives = 0;
 
   for (const prim of geom.primitives) {
-    if (prim.primitiveType !== 4 || prim.vertexCount === 0) continue;
+    if (prim.vertexCount === 0) continue;
+
+    // Point Cloud (primitiveType = 1) & 3D Gaussian Splatting branch
+    if (prim.primitiveType === 1) {
+      const rawPos = attrToFloat32(prim.attributes.position, 3);
+      if (!rawPos) continue;
+      const hasMat = !isIdentityMatrix(prim.matrix);
+      const m = prim.matrix;
+      const posYUpF64 = new Float64Array(prim.vertexCount * 3);
+      for (let i = 0; i < prim.vertexCount; i++) {
+        let ex = rawPos[i * 3]!, ey = rawPos[i * 3 + 1]!, ez = rawPos[i * 3 + 2]!;
+        if (hasMat && m) {
+          const tx = m[0]! * ex + m[4]! * ey + m[8]! * ez + m[12]!;
+          const ty = m[1]! * ex + m[5]! * ey + m[9]! * ez + m[13]!;
+          const tz = m[2]! * ex + m[6]! * ey + m[10]! * ez + m[14]!;
+          ex = tx; ey = ty; ez = tz;
+        }
+        expandEnu(ex, ey, ez);
+        const [gx, gy, gz] = zUpToYUpPoint([ex, ey, ez]);
+        posYUpF64[i * 3] = gx;
+        posYUpF64[i * 3 + 1] = gy;
+        posYUpF64[i * 3 + 2] = gz;
+      }
+      const colors = attrToFloat32(prim.attributes.aColor, 4);
+      const batchIds = attrToFloat32(prim.attributes.aBatchId, 1);
+      if (batchIds) {
+        for (let i = 0; i < batchIds.length; i++) {
+          const id = Math.round(batchIds[i]!);
+          if (id >= 0) smIdSet.add(id);
+        }
+      }
+      // Check for 3DGS attributes (gsScale / gsRotation) on source skeleton
+      const vp = tile.geoPackage?.[prim.skeletonName]?.vertexPackage;
+      const scaleAttr = vp?.vertexAttributes.find((a) => a.semantic === 'gsScale');
+      const rotAttr = vp?.vertexAttributes.find((a) => a.semantic === 'gsRotation');
+      let splatScales: Float32Array | undefined;
+      let splatRotations: Float32Array | undefined;
+      let splatOpacities: Float32Array | undefined;
+      if (scaleAttr && rotAttr) {
+        splatScales = decodeScale(scaleAttr.data, scaleAttr.stride || 4, scaleAttr.offsetInBytes || 0, prim.vertexCount);
+        splatRotations = decodeRotation(rotAttr.data, rotAttr.stride || 4, rotAttr.offsetInBytes || 0, prim.vertexCount);
+        if (colors) {
+          splatOpacities = new Float32Array(prim.vertexCount);
+          for (let i = 0; i < prim.vertexCount; i++) splatOpacities[i] = colors[i * 4 + 3]!;
+        }
+      }
+      pointPreps.push({
+        prim,
+        posYUpF64,
+        ...(colors ? { colors } : {}),
+        ...(batchIds ? { batchIds } : {}),
+        ...(splatScales ? { splatScales } : {}),
+        ...(splatRotations ? { splatRotations } : {}),
+        ...(splatOpacities ? { splatOpacities } : {}),
+      });
+      continue;
+    }
+
+    if (prim.primitiveType !== 4) continue;
 
     const rawPos = attrToFloat32(prim.attributes.position, 3);
     if (!rawPos) continue;
@@ -372,14 +492,29 @@ export async function convertS3mTileToGlb(
     const uv0 = attrToFloat32(prim.attributes.uv, 2);
     const uv1 = attrToFloat32(prim.attributes.uv1, 2);
     const colors = attrToFloat32(prim.attributes.aColor, 4);
-    const batchIds = attrToFloat32(prim.attributes.aBatchId, 1);
+    const geo = tile.geoPackage?.[prim.skeletonName];
+    const rawBatchIds = attrToFloat32(prim.attributes.aBatchId, 1);
+    const batchIds = resolveVertexSmIds(geo?.pickInfo, rawBatchIds, prim.vertexCount);
     const texCoordZ = attrToFloat32(prim.attributes.aTexCoordZ, 1);
     const secTexCoordZ = attrToFloat32(prim.attributes.aSecTexCoordZ, 1);
     const matId = prim.passNames[0];
     const matInfo = matId ? materialMap.get(matId) : undefined;
 
+    // Optional surgical SmID filter for static primitives
+    let filteredIndices = sanitized.indices;
+    if (options.smidFilter !== undefined && batchIds && !(geo?.vertexPackage?.instanceCount)) {
+      const kept: number[] = [];
+      for (let t = 0; t + 2 < sanitized.indices.length; t += 3) {
+        const i0 = sanitized.indices[t]!;
+        if (Math.round(batchIds[i0]!) === options.smidFilter) {
+          kept.push(i0, sanitized.indices[t + 1]!, sanitized.indices[t + 2]!);
+        }
+      }
+      if (kept.length === 0) continue;
+      filteredIndices = new Uint32Array(kept);
+    }
+
     // Check if GPU instanced (instanceMode = 16 or 17)
-    const geo = tile.geoPackage?.[prim.skeletonName];
     const vp = geo?.vertexPackage;
     const isGpuInstanced =
       !!vp &&
@@ -436,10 +571,12 @@ export async function convertS3mTileToGlb(
       const hasGeodeMat = !isIdentityMatrix(prim.matrix);
       const geodeMat = hasGeodeMat && prim.matrix ? (prim.matrix as unknown as Mat4) : null;
       const instanceWorldYUp: Mat4[] = [];
-      let hasNonWhiteInstColor = false;
-      const instColors = stride >= 16 ? new Float32Array(count * 4) : undefined;
+      const keptInstBatchIds: number[] = [];
+      const instBatch = vp.instanceBatchIds;
 
       for (let i = 0; i < count; i++) {
+        const instSmid = instBatch && i < instBatch.length ? Math.round(instBatch[i]!) : -1;
+        if (options.smidFilter !== undefined && instSmid !== options.smidFilter) continue;
         const instMatEnu = s3mRowMajor3x4ToMat4(f32, i * stride);
         const worldEnu = geodeMat ? multiplyMat4(geodeMat, instMatEnu) : instMatEnu;
         for (const c of localCorners) {
@@ -447,30 +584,11 @@ export async function convertS3mTileToGlb(
           expandEnu(wx, wy, wz);
         }
         instanceWorldYUp.push(zUpToYUpMatrix4(worldEnu));
-
-        if (instColors) {
-          const o = i * stride;
-          const r = Number.isFinite(f32[o + 12]) ? f32[o + 12]! : 1;
-          const g = Number.isFinite(f32[o + 13]) ? f32[o + 13]! : 1;
-          const b = Number.isFinite(f32[o + 14]) ? f32[o + 14]! : 1;
-          const a = stride >= 17 && Number.isFinite(f32[o + 15]) ? f32[o + 15]! : 1;
-          instColors[i * 4] = r;
-          instColors[i * 4 + 1] = g;
-          instColors[i * 4 + 2] = b;
-          instColors[i * 4 + 3] = a;
-          if (Math.abs(r - 1) > 1 / 255 || Math.abs(g - 1) > 1 / 255 || Math.abs(b - 1) > 1 / 255 || Math.abs(a - 1) > 1 / 255) {
-            hasNonWhiteInstColor = true;
-          }
-        }
+        if (instSmid >= 0) smIdSet.add(instSmid);
+        keptInstBatchIds.push(instSmid);
       }
 
-      const instBatch = vp.instanceBatchIds;
-      if (instBatch) {
-        for (let i = 0; i < instBatch.length; i++) {
-          const id = Math.round(instBatch[i]!);
-          if (id >= 0) smIdSet.add(id);
-        }
-      }
+      if (instanceWorldYUp.length === 0) continue;
 
       instancedPreps.push({
         prim,
@@ -484,8 +602,7 @@ export async function convertS3mTileToGlb(
         ...(secTexCoordZ ? { secTexCoordZ } : {}),
         indices: sanitized.indices,
         instanceWorldYUp,
-        ...(instBatch ? { instanceBatchIds: instBatch } : {}),
-        ...(instColors && hasNonWhiteInstColor ? { instanceColors: instColors } : {}),
+        ...(instBatch ? { instanceBatchIds: new Float32Array(keptInstBatchIds) } : {}),
       });
       continue;
     }
@@ -541,8 +658,9 @@ export async function convertS3mTileToGlb(
     }
 
     if (batchIds) {
-      for (let i = 0; i < batchIds.length; i++) {
-        const id = Math.round(batchIds[i]!);
+      for (let i = 0; i < filteredIndices.length; i++) {
+        const vi = filteredIndices[i]!;
+        const id = Math.round(batchIds[vi]!);
         if (id >= 0) smIdSet.add(id);
       }
     }
@@ -558,7 +676,7 @@ export async function convertS3mTileToGlb(
       ...(batchIds ? { batchIds } : {}),
       ...(texCoordZ ? { texCoordZ } : {}),
       ...(secTexCoordZ ? { secTexCoordZ } : {}),
-      indices: sanitized.indices,
+      indices: filteredIndices,
     });
   }
 
@@ -590,6 +708,20 @@ export async function convertS3mTileToGlb(
   const gltfMatCache = new Map<string, Material>();
   let texturesEncoded = 0;
   let usesKtx2 = false;
+  let usesWebp = false;
+
+  const orderedSmIds = Array.from(smIdSet).sort((a, b) => a - b);
+  const smIdToFeatureIdx = new Map<number, number>();
+  for (let i = 0; i < orderedSmIds.length; i++) smIdToFeatureIdx.set(orderedSmIds[i]!, i);
+
+  const mapBatchIdsToFeatureIdx = (raw: Float32Array): Float32Array => {
+    const out = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const idx = smIdToFeatureIdx.get(Math.round(raw[i]!));
+      out[i] = idx !== undefined ? idx : 0;
+    }
+    return out;
+  };
 
   const getRawTex = async (texId: string): Promise<RawImage | null> => {
     if (rawTexCache.has(texId)) return rawTexCache.get(texId) ?? null;
@@ -608,6 +740,7 @@ export async function convertS3mTileToGlb(
     if (existing) return existing;
     const encoded = await imageCodec.encode(img, textureFormat, textureQuality);
     if (encoded.mimeType === 'image/ktx2') usesKtx2 = true;
+    if (encoded.mimeType === 'image/webp') usesWebp = true;
     const gltfTex = doc.createTexture(cacheKey).setImage(encoded.bytes).setMimeType(encoded.mimeType);
     gltfTexCache.set(cacheKey, gltfTex);
     texturesEncoded++;
@@ -721,6 +854,7 @@ export async function convertS3mTileToGlb(
 
   const asBuf = (a: ArrayBufferView): TypedArray => a as unknown as TypedArray;
   let totalTriangles = 0;
+  let totalPoints = 0;
   let totalVertices = 0;
   let subAtlasSplits = 0;
   let instancedMeshes = 0;
@@ -776,8 +910,9 @@ export async function convertS3mTileToGlb(
       if (bucket.colors && !isAllWhiteVertexColor(bucket.colors)) {
         gltfPrim.setAttribute('COLOR_0', doc.createAccessor().setType('VEC4').setArray(asBuf(bucket.colors)).setBuffer(buffer));
       }
-      if (bucket.batchIds && bucket.batchIds.some((v) => v >= 0)) {
-        gltfPrim.setAttribute('_FEATURE_ID_0', doc.createAccessor().setType('SCALAR').setArray(asBuf(bucket.batchIds)).setBuffer(buffer));
+      if (bucket.batchIds && bucket.batchIds.some((v) => v >= 0) && orderedSmIds.length > 0) {
+        const mapped = mapBatchIdsToFeatureIdx(bucket.batchIds);
+        gltfPrim.setAttribute('_FEATURE_ID_0', doc.createAccessor().setType('SCALAR').setArray(asBuf(mapped)).setBuffer(buffer));
       }
 
       const idxArray = vc <= 65535 ? new Uint16Array(bucket.indices) : bucket.indices;
@@ -895,7 +1030,52 @@ export async function convertS3mTileToGlb(
     }
   }
 
-  // 3. Optional KTX2 extension registration & geometry compression (Quantize / MeshOpt)
+  // 2.5 Emit Point Cloud & 3DGS primitives (glTF mode = POINTS)
+  if (pointPreps.length > 0) {
+    const ptMesh = doc.createMesh('PointCloudMesh');
+    const ptMat = doc.createMaterial('PointCloudMaterial').setMetallicFactor(0).setRoughnessFactor(1);
+    for (const item of pointPreps) {
+      const centered = applyRtcCentering(
+        item.posYUpF64,
+        rtcCenter[0] !== 0 || rtcCenter[1] !== 0 || rtcCenter[2] !== 0
+          ? rtcCenter
+          : computeRtcCenter(new Float64Array([0, 0, 0])),
+      );
+      const vc = centered.localPositions.length / 3;
+      if (vc === 0) continue;
+      const ptPrim = doc.createPrimitive().setMode(Primitive.Mode.POINTS ?? 0).setMaterial(ptMat);
+      ptPrim.setAttribute('POSITION', doc.createAccessor().setType('VEC3').setArray(asBuf(centered.localPositions)).setBuffer(buffer));
+      if (item.colors) {
+        ptPrim.setAttribute('COLOR_0', doc.createAccessor().setType('VEC4').setArray(asBuf(item.colors)).setBuffer(buffer));
+      }
+      if (item.batchIds && item.batchIds.some((v) => v >= 0) && orderedSmIds.length > 0) {
+        ptPrim.setAttribute(
+          '_FEATURE_ID_0',
+          doc.createAccessor().setType('SCALAR').setArray(asBuf(mapBatchIdsToFeatureIdx(item.batchIds))).setBuffer(buffer),
+        );
+      }
+      if (item.splatScales && item.splatRotations) {
+        ptPrim.setAttribute('_SCALE', doc.createAccessor().setType('VEC3').setArray(asBuf(item.splatScales)).setBuffer(buffer));
+        ptPrim.setAttribute('_ROTATION', doc.createAccessor().setType('VEC4').setArray(asBuf(item.splatRotations)).setBuffer(buffer));
+        if (item.splatOpacities) {
+          ptPrim.setAttribute('_OPACITY', doc.createAccessor().setType('SCALAR').setArray(asBuf(item.splatOpacities)).setBuffer(buffer));
+        }
+      }
+      ptMesh.addPrimitive(ptPrim);
+      totalPoints += vc;
+      totalVertices += vc;
+    }
+    if (ptMesh.listPrimitives().length > 0) {
+      rootNode.addChild(doc.createNode('PointCloudNode').setMesh(ptMesh));
+    } else {
+      ptMesh.dispose();
+    }
+  }
+
+  // 3. Optional WebP / KTX2 extension registration & geometry compression (Quantize / MeshOpt)
+  if (usesWebp) {
+    doc.createExtension(EXTTextureWebP).setRequired(true);
+  }
   if (usesKtx2) {
     doc.createExtension(KHRTextureBasisu).setRequired(true);
   }
@@ -906,6 +1086,7 @@ export async function convertS3mTileToGlb(
 
   const io = new WebIO().registerExtensions([
     EXTMeshGPUInstancing,
+    EXTTextureWebP,
     KHRMeshQuantization,
     EXTMeshoptCompression,
     KHRTextureBasisu,
@@ -919,28 +1100,35 @@ export async function convertS3mTileToGlb(
     io.registerDependencies({ 'meshopt.encoder': MeshoptEncoder });
   }
 
-  const glb = await io.writeBinary(doc);
+  let glb: Uint8Array = await io.writeBinary(doc);
+
+  // Attach standard OGC 3D Tiles 1.1 EXT_mesh_features & EXT_structural_metadata property table
+  if (orderedSmIds.length > 0) {
+    glb = attachStructuralMetadataToGlb(glb, orderedSmIds, options.attributeTable);
+  }
 
   return {
     glb,
     enuBounds,
     triangleCount: totalTriangles,
+    pointCount: totalPoints,
     vertexCount: totalVertices,
     instancedMeshes,
     totalInstances,
-    smIds: Array.from(smIdSet).sort((a, b) => a - b),
+    smIds: orderedSmIds,
     subAtlasSplits,
     texturesEncoded,
     repairedPrimitives,
   };
 }
 
-/** Read a binary GLB buffer back into a @gltf-transform Document (with M2 extensions & MeshOpt decoder). */
+/** Read a binary GLB buffer back into a @gltf-transform Document (with M2/M3 extensions & MeshOpt decoder). */
 export async function readGlbDocument(glb: Uint8Array): Promise<Document> {
   await MeshoptDecoder.ready;
   const io = new WebIO()
     .registerExtensions([
       EXTMeshGPUInstancing,
+      EXTTextureWebP,
       KHRMeshQuantization,
       EXTMeshoptCompression,
       KHRTextureBasisu,
