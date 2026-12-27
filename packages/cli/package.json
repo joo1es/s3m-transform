@@ -1,10 +1,46 @@
 {
   "name": "s3m-transform",
   "version": "0.1.0",
-  "description": "Industrial-grade bidirectional S3M <-> 3D Tiles 1.1 CLI & Local Studio.",
+  "description": "Industrial-grade bidirectional SuperMap S3M <-> OGC 3D Tiles 1.1 lossless ETL CLI & embedded offline bilingual Local Studio.",
+  "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joo1es/s3m-transform.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://joo1es.github.io/s3m-transform/",
+  "bugs": {
+    "url": "https://github.com/joo1es/s3m-transform/issues"
+  },
+  "keywords": [
+    "s3m",
+    "s3mb",
+    "supermap",
+    "3d-tiles",
+    "3dtiles",
+    "gltf",
+    "glb",
+    "3tz",
+    "gis",
+    "cli",
+    "cesium",
+    "studio"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
-    "s3m-transform": "./src/index.ts"
+    "s3m-transform": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "web-dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
   },
   "dependencies": {
     "@s3m-transform/core": "workspace:*",

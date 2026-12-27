@@ -1,0 +1,121 @@
+name: Release (Cross-Platform Binaries + GitHub Release + npm)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    name: Pre-Release Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test ./tests/unit
+      - run: bun run build:web
+
+  build-binaries:
+    name: Compile Single Binary (${{ matrix.artifact }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: s3m-transform-linux-x64
+          - os: macos-latest
+            artifact: s3m-transform-darwin-arm64
+          - os: windows-latest
+            artifact: s3m-transform-win-x64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - name: Build standalone executable with embedded Studio
+        run: bun scripts/build-binary.ts --outfile dist/${{ matrix.artifact }}
+      - name: Smoke test binary --help
+        shell: bash
+        run: ./dist/${{ matrix.artifact }} --help --lang en
+      - name: Generate SHA-256 checksum
+        shell: bash
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}
+            dist/${{ matrix.artifact }}.sha256
+
+  github-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: s3m-transform ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-npm:
+    name: Publish @s3m-transform/core & s3m-transform to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - name: Build and version-stamp npm packages
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          bun scripts/build-npm.ts --version "${TAG#v}"
+      - name: Publish to npmjs.org
+        if: ${{ env.NODE_AUTH_TOKEN != '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm publish --workspace=packages/core --access public --provenance
+          npm publish --workspace=packages/cli --access public --provenance
+      - name: Notice when NPM_TOKEN is not configured
+        if: ${{ env.NODE_AUTH_TOKEN == '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "::warning::NPM_TOKEN secret is not set. Add NPM_TOKEN in GitHub Repository Secrets to enable automatic npm publishing."

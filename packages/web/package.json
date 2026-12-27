@@ -7,6 +7,7 @@
   "dependencies": {
     "@s3m-transform/core": "workspace:*",
     "fflate": "^0.8.4",
+    "s3m-three": "^0.4.71",
     "three": "^0.188.0"
   },
   "scripts": {

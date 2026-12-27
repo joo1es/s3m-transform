@@ -37,6 +37,7 @@
       "dependencies": {
         "@s3m-transform/core": "workspace:*",
         "fflate": "^0.8.4",
+        "s3m-three": "^0.4.71",
         "three": "^0.188.0",
       },
       "devDependencies": {
@@ -153,6 +154,8 @@
     "ndarray-pixels": ["ndarray-pixels@5.2.0", "https://mirrors.cloud.tencent.com/npm/ndarray-pixels/-/ndarray-pixels-5.2.0.tgz", { "dependencies": { "@types/ndarray": "^1.0.14", "ndarray": "^1.0.19", "ndarray-ops": "^1.2.2", "sharp": "^0.35.0" } }, "sha512-lTh4tFKziAatVTa9crIsidUyn+lqujVOQpzfdBWvdFu2wo9Uo6z261lVX7SgMyP89xGmj3TMTPbbxl9YDnV4SA=="],
 
     "property-graph": ["property-graph@4.1.0", "https://mirrors.cloud.tencent.com/npm/property-graph/-/property-graph-4.1.0.tgz", {}, "sha512-AvPcP7XECNWy4LGmFQ77k7un4lSKM4eS29PTvW4ck95uYeLxXPWJM7hLuBqK91FaHqCcgJvIUCuNJjjxKE7VKQ=="],
+
+    "s3m-three": ["s3m-three@0.4.71", "https://mirrors.cloud.tencent.com/npm/s3m-three/-/s3m-three-0.4.71.tgz", { "peerDependencies": { "three": ">=0.155.0" } }, "sha512-vxb1u0eU17nXJUliqymMMRET913M9cPJ9w8BXQVwFccs1iird6LcjWUUQmajv99+ZjaBU7rknSX+ANKDFw8JeQ=="],
 
     "s3m-transform": ["s3m-transform@workspace:packages/cli"],
 

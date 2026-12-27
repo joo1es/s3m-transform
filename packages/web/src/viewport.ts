@@ -1,9 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { parseS3MB } from '../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBParser.js';
-import { buildTileObjects } from '../../../../s3m-maplibre/packages/s3m-three/dist/render/GeometryBuilder.js';
-import { setCompressedTexturesSupported } from '../../../../s3m-maplibre/packages/s3m-three/dist/render/TextureFactory.js';
+import { parseS3MB, buildTileObjects } from 's3m-three';
+import { setCompressedTexturesSupported } from '../node_modules/s3m-three/dist/render/TextureFactory.js';
 import { computePixelDiff, type PixelDiffResult } from './diffMetrics.ts';
 import type { TileSourceProvider } from './transport.ts';
 

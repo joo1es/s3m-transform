@@ -1,12 +1,12 @@
 /**
- * Pure parser bridge to sibling `s3m-three` compiled core modules (zero Three.js / WebGL runtime coupling).
+ * Pure parser bridge to vendored `s3m-three` pure core modules (zero Three.js / WebGL / sibling-repo coupling).
  */
 export {
   parseS3MB,
   type ParseOptions,
   type InflateFn,
   type DecompressFn,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBParser.js';
+} from '../../vendor/s3m-three/core/S3MBParser.js';
 export {
   parseS3MBlock,
   parseS3MBlockTextureFile,
@@ -16,11 +16,11 @@ export {
   type S3MBlockTile,
   type S3MBlockAtlasImage,
   type LeafSprite,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBlockParser.js';
+} from '../../vendor/s3m-three/core/S3MBlockParser.js';
 export {
   decodeScale,
   decodeRotation,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/GaussianSplat.js';
+} from '../../vendor/s3m-three/core/GaussianSplat.js';
 export {
   assembleTileGeometry,
   type AssembleOptions,
@@ -28,17 +28,17 @@ export {
   type PrimitiveAttributes,
   type PlainAttribute,
   type TileGeometryData,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/TileGeometry.js';
+} from '../../vendor/s3m-three/core/TileGeometry.js';
 export {
   decodeTextureData,
   type DecodedTextureData,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/TextureDecode.js';
+} from '../../vendor/s3m-three/core/TextureDecode.js';
 export {
   decodeTexMatrix,
   isTexCoordDisabled,
   isTexCoordWhite,
   type TexMatrix,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/TexCoordZ.js';
+} from '../../vendor/s3m-three/core/TexCoordZ.js';
 export {
   parseConfigText,
   classifyDatasetKind,
@@ -46,11 +46,11 @@ export {
   usableGeoBounds,
   reprojectConfigToGeographic,
   type SpatialReference,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/tileset/config.js';
+} from '../../vendor/s3m-three/tileset/config.js';
 export type {
   ParsedTile,
   PageLOD,
   Geode,
   BoundingBox as S3mBoundingBox,
   S3MTexture,
-} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/types.js';
+} from '../../vendor/s3m-three/core/types.js';

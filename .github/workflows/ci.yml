@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Typecheck, Unit Tests & Offline Bundle Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck all workspaces
+        run: bun run typecheck
+
+      - name: Run unit tests (including i18n parity & M0-M5 gates)
+        run: bun test ./tests/unit
+
+      - name: Build 100% offline air-gapped Web Workbench
+        run: bun run build:web
+
+      - name: Verify Zero-CDN Air-Gapped Bundle
+        run: |
+          bun -e '
+            import { readFileSync } from "node:fs";
+            const html = readFileSync("packages/web/dist/index.html", "utf8");
+            const css = readFileSync("packages/web/dist/app.css", "utf8");
+            if (/https?:\/\/[^\s"\x27]+\.(js|css|woff2?|ttf|png|svg)/i.test(html)) process.exit(1);
+            if (/@import\s+url\([\x27"]?https?:\/\//i.test(css)) process.exit(1);
+            console.log("Zero-CDN Air-Gapped Bundle Audit: PASS");
+          '
+
+      - name: Build publishable npm packages
+        run: bun run build:npm

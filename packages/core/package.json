@@ -1,11 +1,50 @@
 {
   "name": "@s3m-transform/core",
   "version": "0.1.0",
-  "description": "Host-agnostic pure TypeScript core for S3M <-> OGC 3D Tiles 1.1 lossless transformation, geodetic math, bilingual i18n, and QA verification.",
+  "description": "Host-agnostic pure TypeScript core for bidirectional SuperMap S3M <-> OGC 3D Tiles 1.1 lossless ETL, geodetic math, bilingual i18n, and audit-grade QA verification.",
+  "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joo1es/s3m-transform.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://joo1es.github.io/s3m-transform/",
+  "bugs": {
+    "url": "https://github.com/joo1es/s3m-transform/issues"
+  },
+  "keywords": [
+    "s3m",
+    "s3mb",
+    "supermap",
+    "3d-tiles",
+    "3dtiles",
+    "gltf",
+    "glb",
+    "3tz",
+    "gis",
+    "bim",
+    "cesium",
+    "geospatial"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "bun": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
     "./i18n": "./src/i18n/index.ts",
     "./errors": "./src/errors/index.ts",
     "./math": "./src/math/index.ts"

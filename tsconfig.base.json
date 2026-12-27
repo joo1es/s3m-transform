@@ -13,6 +13,9 @@
     "isolatedModules": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "paths": {
+      "@s3m-transform/core": ["./packages/core/src/index.ts"]
+    }
   }
 }

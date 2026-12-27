@@ -1,0 +1,67 @@
+/**
+ * 鉴权适配（Authenticate Hook）
+ *
+ * S3M 服务经常挂在带鉴权的网关后面：有的要求 URL 带 `?token=...`，有的要求
+ * 请求头带 `Authorization` / `X-Token`，还有的 token 会过期需要定期换。内核在
+ * 主线程发出的全部请求（数据集配置 scp、瓦片 .s3mb/.s3mblock、子图集 .texblock、
+ * 棱线缓存、iServer 属性查询）都从这一个钩子过一遍，由使用方统一改写。
+ *
+ * 设计约束（对应 AGENTS.md 不变式①）：不传 `authenticate` 时，请求路径与旧版
+ * 逐字一致——`authFetch` 直接短路到裸 `fetch(url)` / `fetch(url, init)`，连 init
+ * 对象都不新建。
+ *
+ * 注意：鉴权只作用于**发到网络上的请求**，不参与内核的缓存键（瓦片 URL 带 `#N`
+ * 片段与 nodes/pending 等内部 Map 的键都是改写前的原 URL），token 轮换不会导致
+ * 重复加载同一块瓦片。重试时每次重新过钩子，token 刷新后重试天然带上新值。
+ */
+/** 把钩子返回值归一成 `{ url, headers }`；返回值异常时兜底用原 URL */
+export async function resolveAuthRequest(url, auth, kind, context) {
+    if (!auth)
+        return { url };
+    const ctx = context ?? { attempt: 0 };
+    const out = await auth(url, kind, ctx);
+    if (typeof out === 'string')
+        return { url: out || url };
+    if (!out || typeof out !== 'object')
+        return { url };
+    return { url: out.url || url, headers: out.headers };
+}
+/**
+ * 带鉴权的 fetch：先过钩子改写 URL / 追加 header，再发请求。
+ * `init.headers`（调用方自带的头）优先级高于钩子返回的 headers。
+ * `auth` 未配置时与裸 `fetch` 完全等价（参数原样透传，不新建 init）。
+ */
+export async function authFetch(url, auth, kind, init, fetchImpl = fetch, context) {
+    if (!auth)
+        return init === undefined ? fetchImpl(url) : fetchImpl(url, init);
+    const resolved = await resolveAuthRequest(url, auth, kind, context);
+    const hookHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : null;
+    if (!hookHeaders)
+        return init === undefined ? fetchImpl(resolved.url) : fetchImpl(resolved.url, init);
+    // 合并必须按 HeadersInit 的三种形态分别展开，不能对象展开：
+    //   · 调用方传 `Headers` 实例时 `{ ...hook, ...init.headers }` 展开得到 `{}` —— 静默丢掉
+    //     全部调用方请求头（Range / If-None-Match / 自定义 token 一起消失）；
+    //   · 传 `[string, string][]` 时展开成数字键，`fetch` 直接报 illegal header；
+    //   · 名字大小写敏感，`'x-token'` 与 `'X-Token'` 会被当成两个头。
+    // 钩子头先写、调用方头后写 = 调用方显式给的头优先（与旧契约一致）；输出仍是普通对象，
+    // 不改变既有调用方看到的形状。
+    const merged = new Map();
+    for (const [key, value] of [...headerEntries(hookHeaders), ...headerEntries(init?.headers)]) {
+        merged.set(key.toLowerCase(), [key, value]);
+    }
+    const headers = {};
+    for (const [key, value] of merged.values())
+        headers[key] = value;
+    return fetchImpl(resolved.url, { ...init, headers });
+}
+/** `HeadersInit` → 键值对数组（Headers 实例 / 元组数组 / 普通对象三种形态都认） */
+function headerEntries(h) {
+    if (!h)
+        return [];
+    if (typeof Headers !== 'undefined' && h instanceof Headers)
+        return [...h.entries()];
+    if (Array.isArray(h))
+        return h.map(([k, v]) => [String(k), String(v)]);
+    return Object.entries(h);
+}
+//# sourceMappingURL=AuthFetch.js.map

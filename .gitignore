@@ -6,6 +6,11 @@ coverage/
 *.tmp
 out-*/
 .studio-jobs/
+packages/cli/web-dist/
+packages/cli/LICENSE
+packages/cli/README.md
+packages/core/LICENSE
+packages/core/README.md
 verify-report.json
 verify-report.html
 .s3m-transform.state.json

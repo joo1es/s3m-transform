@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import {
   Archive3tzTileFS,
@@ -23,6 +25,7 @@ import {
 } from '@s3m-transform/core';
 import { SharpImageCodec } from './nodeCodec.ts';
 import { NodeTileFS } from './nodeFs.ts';
+import { EMBEDDED_WEB_ASSETS } from './embeddedWeb.ts';
 
 export interface StudioSampleDef {
   readonly id: string;
@@ -155,7 +158,7 @@ function resolveSourceInput(
   throw new Error('Invalid source specification');
 }
 
-function safeServeFile(baseDir: string, relPath: string): Response {
+async function safeServeFile(baseDir: string, relPath: string): Promise<Response> {
   const resolvedBase = path.resolve(baseDir);
   const full = path.resolve(resolvedBase, relPath.replace(/^\/+/, ''));
   if (!full.startsWith(resolvedBase)) {
@@ -165,12 +168,25 @@ function safeServeFile(baseDir: string, relPath: string): Response {
     return new Response(`Not Found: ${relPath}`, { status: 404 });
   }
   const ext = path.extname(full).toLowerCase();
-  return new Response(Bun.file(full), {
+  const data = await readFile(full);
+  return new Response(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), {
     headers: {
       'content-type': MIME[ext] ?? 'application/octet-stream',
       'cache-control': 'no-store',
     },
   });
+}
+
+function hasToktxOnPath(): boolean {
+  try {
+    if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+      return Bun.which('toktx') !== null;
+    }
+    execFileSync(process.platform === 'win32' ? 'where' : 'which', ['toktx'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface StudioServerOptions {
@@ -188,18 +204,17 @@ export interface RunningStudioServer {
 }
 
 export function startStudioServer(opts: StudioServerOptions = {}): RunningStudioServer {
-  const repoRoot = path.resolve(import.meta.dir, '../../..');
-  const webDistDir = opts.webDistDir ?? path.join(repoRoot, 'packages/web/dist');
-  const jobsRootDir = opts.jobsRootDir ?? path.join(repoRoot, '.studio-jobs');
+  const repoRoot = path.resolve(import.meta.dir ?? path.dirname(new URL(import.meta.url).pathname), '../../..');
+  const packagedWebDist = path.resolve(import.meta.dir ?? path.dirname(new URL(import.meta.url).pathname), '../web-dist');
+  const devWebDist = path.join(repoRoot, 'packages/web/dist');
+  const webDistDir = opts.webDistDir ?? (existsSync(devWebDist) ? devWebDist : packagedWebDist);
+  const jobsRootDir = opts.jobsRootDir ?? path.join(os.tmpdir(), 's3m-transform-studio-jobs');
   const samples = discoverLocalSamples(repoRoot);
   const jobs = new Map<string, JobRecord>();
-  const toktxAvailable = Bun.which('toktx') !== null;
+  const toktxAvailable = hasToktxOnPath();
   let jobCounter = 0;
 
-  const server = Bun.serve({
-    port: opts.port ?? 4310,
-    hostname: opts.host ?? '127.0.0.1',
-    async fetch(req) {
+  const handleFetch = async (req: Request): Promise<Response> => {
       const url = new URL(req.url);
       const pathname = decodeURIComponent(url.pathname);
 
@@ -403,20 +418,70 @@ export function startStudioServer(opts: StudioServerOptions = {}): RunningStudio
         return safeServeFile(dir, rel!);
       }
 
-      // 5. Serve Built Offline Air-Gapped Web Workbench Static Bundle
-      if (!existsSync(webDistDir)) {
-        return new Response(
-          'Web Workbench bundle not built yet. Run `bun run build:web` first.',
-          { status: 503 },
-        );
-      }
+      // 5. Serve Built Offline Air-Gapped Web Workbench (disk dist OR embedded single-binary assets)
       const staticRel = pathname === '/' ? 'index.html' : pathname.slice(1);
-      return safeServeFile(webDistDir, staticRel);
-    },
-  });
+      if (existsSync(webDistDir)) {
+        return safeServeFile(webDistDir, staticRel);
+      }
+      const embedded = EMBEDDED_WEB_ASSETS[staticRel as keyof typeof EMBEDDED_WEB_ASSETS];
+      if (embedded !== undefined) {
+        const ext = path.extname(staticRel).toLowerCase();
+        return new Response(embedded, {
+          headers: {
+            'content-type': MIME[ext] ?? 'application/octet-stream',
+            'cache-control': 'no-store',
+          },
+        });
+      }
+      return new Response(
+        'Web Workbench bundle not built yet. Run `bun run build:web` first.',
+        { status: 503 },
+      );
+    };
 
-  const resolvedPort = server.port ?? opts.port ?? 4310;
   const host = opts.host ?? '127.0.0.1';
+  const reqPort = opts.port ?? 4310;
+
+  let resolvedPort = reqPort;
+  let stopFn: () => void;
+
+  if (typeof Bun !== 'undefined' && typeof Bun.serve === 'function') {
+    const server = Bun.serve({
+      port: reqPort,
+      hostname: host,
+      fetch: handleFetch,
+    });
+    resolvedPort = server.port ?? reqPort;
+    stopFn = () => server.stop(true);
+  } else {
+    // Node.js >=20 native HTTP fallback so `npx s3m-transform studio` works without Bun
+    const nodeServer = http.createServer(async (nodeReq, nodeRes) => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of nodeReq) chunks.push(Buffer.from(chunk));
+        const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+        const fullUrl = `http://${nodeReq.headers.host || `${host}:${resolvedPort}`}${nodeReq.url || '/'}`;
+        const webReq = new Request(fullUrl, {
+          method: nodeReq.method || 'GET',
+          headers: nodeReq.headers as Record<string, string>,
+          ...(bodyBuf && nodeReq.method !== 'GET' && nodeReq.method !== 'HEAD' ? { body: bodyBuf } : {}),
+        });
+        const webRes = await handleFetch(webReq);
+        nodeRes.statusCode = webRes.status;
+        webRes.headers.forEach((v, k) => nodeRes.setHeader(k, v));
+        const ab = await webRes.arrayBuffer();
+        nodeRes.end(Buffer.from(ab));
+      } catch (err) {
+        nodeRes.statusCode = 500;
+        nodeRes.end(err instanceof Error ? err.message : String(err));
+      }
+    });
+    nodeServer.listen(reqPort, host);
+    const addr = nodeServer.address();
+    if (addr && typeof addr === 'object') resolvedPort = addr.port;
+    stopFn = () => nodeServer.close();
+  }
+
   const url = `http://${host}:${resolvedPort}/`;
   const tr = createTranslator(opts.locale ?? 'zh-CN');
   if (opts.port !== 0) {
@@ -433,8 +498,6 @@ export function startStudioServer(opts: StudioServerOptions = {}): RunningStudio
   return {
     url,
     port: resolvedPort,
-    stop() {
-      server.stop(true);
-    },
+    stop: stopFn,
   };
 }
