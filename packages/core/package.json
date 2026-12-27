@@ -1,0 +1,20 @@
+{
+  "name": "@s3m-transform/core",
+  "version": "0.1.0",
+  "description": "Host-agnostic pure TypeScript core for S3M <-> OGC 3D Tiles 1.1 lossless transformation, geodetic math, bilingual i18n, and QA verification.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./i18n": "./src/i18n/index.ts",
+    "./errors": "./src/errors/index.ts",
+    "./math": "./src/math/index.ts"
+  },
+  "dependencies": {
+    "@gltf-transform/core": "^4.1.0",
+    "@gltf-transform/extensions": "^4.1.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

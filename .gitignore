@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.turbo/
+*.tsbuildinfo
+*.tmp
+out-*/
+verify-report.json
+verify-report.html
+.s3m-transform.state.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+{
+  "name": "@s3m-transform/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline air-gapped bilingual GIS/DCC workbench for s3m-transform.",
+  "type": "module",
+  "dependencies": {
+    "@s3m-transform/core": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

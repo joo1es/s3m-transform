@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>s3m-transform — Dual QA Viewport (S3M vs 3D Tiles 1.1)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0d1117; color: #e6edf3; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; font-size: 13px; }
+    .topbar {
+      height: 44px; background: #161b22; border-bottom: 1px solid #30363d;
+      display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; letter-spacing: 0.2px; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 4px; background: #1f6feb33; color: #79c0ff; border: 1px solid #388bfd55; }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    select, button {
+      background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 4px;
+      padding: 4px 9px; font-size: 12px; cursor: pointer;
+    }
+    button:hover, select:hover { border-color: #58a6ff; }
+    button.active { background: #1f6feb; border-color: #388bfd; color: #fff; }
+    .stage { position: relative; display: flex; width: 100%; height: calc(100% - 76px); }
+    .pane { position: relative; flex: 1; height: 100%; overflow: hidden; }
+    .pane + .pane { border-left: 2px solid #30363d; }
+    canvas { display: block; width: 100%; height: 100%; }
+    .pane-label {
+      position: absolute; top: 10px; left: 12px; z-index: 5;
+      background: rgba(13, 17, 23, 0.85); border: 1px solid #30363d; border-radius: 5px;
+      padding: 5px 10px; font-size: 12px; backdrop-filter: blur(4px); pointer-events: none;
+    }
+    .pane-label strong { color: #58a6ff; }
+    .pane-label.right strong { color: #3fb950; }
+    .statusbar {
+      height: 32px; background: #161b22; border-top: 1px solid #30363d;
+      display: flex; align-items: center; justify-content: space-between; padding: 0 14px;
+      font-variant-numeric: tabular-nums; font-size: 12px; color: #8b949e;
+    }
+    .ok { color: #3fb950; font-weight: 600; }
+    .err { color: #f85149; font-weight: 600; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span>s3m-transform</span>
+      <span class="badge" id="i18n-badge">离线双屏质检视口</span>
+    </div>
+    <div class="controls">
+      <select id="dataset-select">
+        <option value="v3">CBD v3.0 (7 Tiles / Sub-Atlas + Bake)</option>
+        <option value="v1">CBD v1.0 (Classic Dual-Tex Bake)</option>
+      </select>
+      <select id="lod-select">
+        <option value="leaves">Finest Leaves (最细叶子层)</option>
+        <option value="root">Root Tile (最粗根瓦片)</option>
+      </select>
+      <button id="cam-overview" class="active" data-cam="overview">全景 / Overview</button>
+      <button id="cam-plaza" data-cam="plaza">广场阴影 / Plaza</button>
+      <button id="cam-closeup" data-cam="closeup">立面细节 / Facade</button>
+      <button id="btn-lang">EN / 中文</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="pane" id="pane-left">
+      <div class="pane-label left"><strong id="lbl-left">原版 S3M (s3m-three)</strong> <span id="stat-left">加载中...</span></div>
+    </div>
+    <div class="pane" id="pane-right">
+      <div class="pane-label right"><strong id="lbl-right">转换产物 3D Tiles 1.1 (glTF 2.0 GLB)</strong> <span id="stat-right">加载中...</span></div>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <span id="status-main">Initializing WebGL2 viewports...</span>
+    <span id="status-delta">ΔBox: --</span>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { parseS3MB } from '/vendor/s3m-three/core/S3MBParser.js';
+    import { buildTileObjects } from '/vendor/s3m-three/render/GeometryBuilder.js';
+    import { setCompressedTexturesSupported } from '/vendor/s3m-three/render/TextureFactory.js';
+
+    const I18N = {
+      zh: {
+        htmlLang: 'zh-CN',
+        badge: '离线双屏质检视口（零外联）',
+        left: '原版 S3M (s3m-three)',
+        right: '转换产物 3D Tiles 1.1 (glTF 2.0)',
+        loading: '加载中...',
+        ready: '质检就绪',
+        camOverview: '全景视角',
+        camPlaza: '广场阴影',
+        camCloseup: '立面细节',
+        lodLeaves: '最细叶子层 (Finest Leaves)',
+        lodRoot: '最粗根瓦片 (Root Tile)',
+        dsV3: 'CBD v3.0（7 块完整树 / 子图集 + 烘焙阴影）',
+        dsV1: 'CBD v1.0（经典双纹理烘焙阴影）',
+        langBtn: 'EN',
+      },
+      en: {
+        htmlLang: 'en-US',
+        badge: 'Air-Gapped Dual QA Viewport',
+        left: 'Source S3M (s3m-three)',
+        right: 'Converted 3D Tiles 1.1 (glTF 2.0)',
+        loading: 'Loading...',
+        ready: 'QA READY',
+        camOverview: 'Overview',
+        camPlaza: 'Plaza Shadows',
+        camCloseup: 'Facade Detail',
+        lodLeaves: 'Finest Leaves',
+        lodRoot: 'Root Tile',
+        dsV3: 'CBD v3.0 (7 Tiles / Sub-Atlas + Bake)',
+        dsV1: 'CBD v1.0 (Classic Dual-Tex Bake)',
+        langBtn: '中文',
+      },
+    };
+    function detectBrowserLang() {
+      try {
+        const saved = localStorage.getItem('s3m-transform.lang');
+        if (saved === 'zh' || saved === 'en') return saved;
+      } catch {}
+      const nav = (navigator.languages && navigator.languages[0]) || navigator.language || 'en-US';
+      return /^zh/i.test(nav) ? 'zh' : 'en';
+    }
+    let lang = detectBrowserLang();
+    function applyLang() {
+      const d = I18N[lang];
+      document.documentElement.lang = d.htmlLang;
+      document.getElementById('i18n-badge').textContent = d.badge;
+      document.getElementById('lbl-left').textContent = d.left;
+      document.getElementById('lbl-right').textContent = d.right;
+      document.getElementById('cam-overview').textContent = d.camOverview;
+      document.getElementById('cam-plaza').textContent = d.camPlaza;
+      document.getElementById('cam-closeup').textContent = d.camCloseup;
+      document.getElementById('btn-lang').textContent = d.langBtn;
+      const dsSel = document.getElementById('dataset-select');
+      dsSel.options[0].textContent = d.dsV3;
+      dsSel.options[1].textContent = d.dsV1;
+      const lodSel = document.getElementById('lod-select');
+      lodSel.options[0].textContent = d.lodLeaves;
+      lodSel.options[1].textContent = d.lodRoot;
+    }
+    document.getElementById('btn-lang').addEventListener('click', () => {
+      lang = lang === 'zh' ? 'en' : 'zh';
+      try { localStorage.setItem('s3m-transform.lang', lang); } catch {}
+      applyLang();
+    });
+    applyLang();
+
+    function createViewport(container) {
+      const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      container.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x16202e);
+
+      // Balanced sky-dominant lighting so glTF occlusionTexture (aoMap) and S3M bake match closely
+      const hemi = new THREE.HemisphereLight(0xf5f8ff, 0x737b86, 2.2);
+      scene.add(hemi);
+      const sun = new THREE.DirectionalLight(0xffffff, 0.55);
+      sun.position.set(180, 320, 210);
+      scene.add(sun);
+
+      const grid = new THREE.GridHelper(600, 30, 0x3b4859, 0x222c38);
+      grid.position.y = -0.1;
+      scene.add(grid);
+
+      const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.5, 5000);
+      camera.position.set(220, 180, 260);
+
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = false;
+      controls.target.set(-30, 40, -110);
+      controls.update();
+
+      const root = new THREE.Group();
+      scene.add(root);
+
+      return { container, renderer, scene, camera, controls, root };
+    }
+
+    const leftVP = createViewport(document.getElementById('pane-left'));
+    const rightVP = createViewport(document.getElementById('pane-right'));
+
+    // Match S3MViewer._syncTextureCapabilities: enable S3TC hardware upload on left s3m-three viewport
+    const leftGl = leftVP.renderer.getContext();
+    const s3tcOk = !!leftGl.getExtension('WEBGL_compressed_texture_s3tc') && !!leftGl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
+    setCompressedTexturesSupported(s3tcOk);
+
+    // Synchronize cameras bidirectionally
+    let syncing = false;
+    function syncCam(src, dst) {
+      if (syncing) return;
+      syncing = true;
+      dst.camera.position.copy(src.camera.position);
+      dst.camera.quaternion.copy(src.camera.quaternion);
+      dst.controls.target.copy(src.controls.target);
+      dst.controls.update();
+      syncing = false;
+    }
+    leftVP.controls.addEventListener('change', () => syncCam(leftVP, rightVP));
+    rightVP.controls.addEventListener('change', () => syncCam(rightVP, leftVP));
+
+    function setCameraPreset(name, center) {
+      const cx = center.x, cy = center.y, cz = center.z;
+      const presets = {
+        overview: { pos: [cx + 210, cy + 170, cz + 240], target: [cx, cy, cz] },
+        plaza:    { pos: [cx - 40, cy + 160, cz + 150], target: [cx, cy - 30, cz] },
+        closeup:  { pos: [cx + 75, cy + 65, cz + 95], target: [cx - 10, cy + 25, cz - 15] },
+      };
+      const p = presets[name] || presets.overview;
+      leftVP.camera.position.set(...p.pos);
+      leftVP.controls.target.set(...p.target);
+      leftVP.controls.update();
+      syncCam(leftVP, rightVP);
+      document.querySelectorAll('[data-cam]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.cam === name);
+      });
+    }
+
+    let lastCenter = new THREE.Vector3(-40, 40, -130);
+    document.querySelectorAll('[data-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => setCameraPreset(btn.dataset.cam, lastCenter));
+    });
+
+    function clearGroup(group) {
+      while (group.children.length > 0) {
+        group.remove(group.children[0]);
+      }
+    }
+
+    function countTris(obj) {
+      let tris = 0;
+      let meshes = 0;
+      obj.traverse((n) => {
+        if (n.isMesh && n.geometry) {
+          meshes++;
+          const idx = n.geometry.index;
+          tris += idx ? idx.count / 3 : (n.geometry.attributes.position?.count ?? 0) / 3;
+        }
+      });
+      return { meshes, tris: Math.round(tris) };
+    }
+
+    function collectLeafUris(node, out = []) {
+      if (!node.children || node.children.length === 0) {
+        if (node.content?.uri) out.push(node.content.uri);
+      } else {
+        for (const c of node.children) collectLeafUris(c, out);
+      }
+      return out;
+    }
+
+    const DATASETS = {
+      v3: {
+        s3mBase: '/s3m-v3/',
+        tilesBase: '/tiles-v3/',
+      },
+      v1: {
+        s3mBase: '/s3m-v1/',
+        tilesBase: '/tiles-v1/',
+      },
+    };
+
+    const gltfLoader = new GLTFLoader();
+    let loadGen = 0;
+
+    async function loadPair() {
+      const gen = ++loadGen;
+      const dsKey = document.getElementById('dataset-select').value;
+      const lodKey = document.getElementById('lod-select').value;
+      const ds = DATASETS[dsKey];
+
+      document.getElementById('stat-left').textContent = I18N[lang].loading;
+      document.getElementById('stat-right').textContent = I18N[lang].loading;
+      document.getElementById('status-main').textContent = `Loading ${dsKey.toUpperCase()} (${lodKey})...`;
+
+      clearGroup(leftVP.root);
+      clearGroup(rightVP.root);
+
+      // Load tileset.json first so Left S3M and Right 3D Tiles 1.1 ALWAYS load the exact same LOD tiles!
+      const tsRes = await fetch(ds.tilesBase + 'tileset.json');
+      const tileset = await tsRes.json();
+      if (gen !== loadGen) return;
+      const glbUris = lodKey === 'root'
+        ? [tileset.root.content.uri]
+        : collectLeafUris(tileset.root);
+
+      // Derive exact matching .s3mb paths from tiles/<rel>.glb
+      const s3mFiles = glbUris.map((u) => u.replace(/^tiles\//, '').replace(/\.glb$/i, '.s3mb'));
+
+      // 1. Load Left (Native S3M via s3m-three)
+      const s3mContainer = new THREE.Group();
+      // Rotate S3M Z-up ENU -> Y-up (-90 deg around X) to match glTF Y-up
+      s3mContainer.rotation.x = -Math.PI / 2;
+
+      for (const rel of s3mFiles) {
+        const res = await fetch(ds.s3mBase + rel);
+        if (gen !== loadGen) return;
+        if (!res.ok) throw new Error(`Failed to fetch S3M ${rel}: ${res.status}`);
+        const ab = await res.arrayBuffer();
+        const parsed = await parseS3MB(ab);
+        const built = await buildTileObjects(parsed, { batching: false, dedupeCoincident: false });
+        if (gen !== loadGen) return;
+        s3mContainer.add(built.group);
+      }
+
+      // 2. Load Right (Converted 3D Tiles 1.1 GLBs)
+      const gltfScenes = [];
+      for (const uri of glbUris) {
+        const gltf = await gltfLoader.loadAsync(ds.tilesBase + uri);
+        if (gen !== loadGen) return;
+        gltfScenes.push(gltf.scene);
+      }
+
+      if (gen !== loadGen) return;
+      clearGroup(leftVP.root);
+      clearGroup(rightVP.root);
+      leftVP.root.add(s3mContainer);
+      for (const sc of gltfScenes) rightVP.root.add(sc);
+
+      leftVP.root.updateMatrixWorld(true);
+      rightVP.root.updateMatrixWorld(true);
+
+      const leftBox = new THREE.Box3().setFromObject(leftVP.root);
+      const rightBox = new THREE.Box3().setFromObject(rightVP.root);
+      const minDelta = leftBox.min.distanceTo(rightBox.min) * 1000;
+      const maxDelta = leftBox.max.distanceTo(rightBox.max) * 1000;
+      const maxMm = Math.max(minDelta, maxDelta);
+
+      const ls = countTris(leftVP.root);
+      const rs = countTris(rightVP.root);
+      document.getElementById('stat-left').textContent = `| ${ls.meshes} meshes, ${ls.tris} tris`;
+      document.getElementById('stat-right').textContent = `| ${rs.meshes} meshes, ${rs.tris} tris (3D Tiles ${tileset.asset.version})`;
+
+      const deltaEl = document.getElementById('status-delta');
+      deltaEl.innerHTML = `ΔBox: <span class="${maxMm < 10 ? 'ok' : 'err'}">${maxMm.toFixed(2)} mm</span> | Tris: ${ls.tris} vs ${rs.tris}`;
+      document.getElementById('status-main').innerHTML = `<span class="ok">QA READY</span> — ${dsKey.toUpperCase()} (${lodKey}) | ${glbUris.length} GLB tile(s)`;
+
+      lastCenter = rightBox.getCenter(new THREE.Vector3());
+      setCameraPreset('overview', lastCenter);
+
+      window.__QA_STATE__ = {
+        dataset: dsKey,
+        lod: lodKey,
+        leftTris: ls.tris,
+        rightTris: rs.tris,
+        maxBoxDeltaMm: Number(maxMm.toFixed(3)),
+        tilesetVersion: tileset.asset.version,
+        glbCount: glbUris.length,
+        ready: true,
+      };
+    }
+
+    document.getElementById('dataset-select').addEventListener('change', loadPair);
+    document.getElementById('lod-select').addEventListener('change', loadPair);
+
+    window.addEventListener('resize', () => {
+      for (const vp of [leftVP, rightVP]) {
+        const w = vp.container.clientWidth;
+        const h = vp.container.clientHeight;
+        vp.camera.aspect = w / h;
+        vp.camera.updateProjectionMatrix();
+        vp.renderer.setSize(w, h);
+      }
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      leftVP.renderer.render(leftVP.scene, leftVP.camera);
+      rightVP.renderer.render(rightVP.scene, rightVP.camera);
+    }
+    animate();
+
+    loadPair().catch((err) => {
+      console.error(err);
+      document.getElementById('status-main').innerHTML = `<span class="err">ERROR: ${err.message}</span>`;
+    });
+  </script>
+</body>
+</html>
