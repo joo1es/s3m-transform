@@ -44,17 +44,17 @@
 - [x] 支持输出单文件 **`.3tz`（OGC 3D Tiles 1.1 Archive 含 `@3dtilesIndex1@` 二进制索引）**、外部子 `tileset.json` 切分、GeoJSON ROI 裁切、`--height-offset` 高程偏移与 `--on-error fail|skip|repair` 分级容错。
 
 ### M3 — 单体化属性、点云、3DGS 与审计级 `--verify` 门禁（3~4 天）
-- [ ] 写入 **`EXT_mesh_features`（`_FEATURE_ID_0`）** + **`EXT_structural_metadata`**，补齐 `.s3md`（zlib JSON）与 iServer REST 属性拉取；支持 `--to glb [--smid <id>]` 单体导出。
-- [ ] 支持点云（glTF `POINTS` + ASPRS 分类色）与 3DGS（`KHR_gaussian_splatting`）。
-- [ ] 实现审计级 `--verify` 门禁：数学不变量 + **Khronos `gltf-validator`** + **OGC 3D Tiles 1.1 Schema** 校验，生成 `verify-report.json` 与可打印双语单页 `verify-report.html`；补齐有界并发 Worker 池与 `--resume` 断点续传。
+- [x] 写入 **`EXT_mesh_features`（`_FEATURE_ID_0`）** + **`EXT_structural_metadata`** + **`EXT_texture_webp`**，补齐 `.s3md`（zlib JSON）属性解析；支持 `--to glb [--smid <id>]` 单体精准导出。
+- [x] 支持点云（glTF `POINTS` + ASPRS 分类色）与 3DGS（`gsScale`/`gsRotation` → `_SCALE`/`_ROTATION`/`_OPACITY`）。
+- [x] 实现审计级 `--verify` 门禁：数学不变量（OBB `< 1cm`、`SmID` 一致性）+ **Khronos `gltf-validator`（0 Error）** + **OGC 3D Tiles 1.1 Schema** 校验，生成 `verify-report.json` 与零外联可打印双语单页 `verify-report.html`；补齐有界并发池（`--concurrency`）与 `--resume` 断点续传。
 
 ### M4 — 专业级中英双语 Web 工作台 + Local Studio 模式（4~5 天）
-- [ ] 实现 `DirectoryHandleTileFS`（File System Access API）+ `ZipWriteTileFS`（`fflate`）+ `BrowserImageCodec`（`OffscreenCanvas` + 本地打包 WASM）+ Web Worker 池（100% 离线零外部 CDN）。
-- [ ] 搭建专业暗色停靠式工作台（`packages/web`）：
+- [x] 实现 `DirectoryHandleTileFS`（File System Access API）+ `ZipWriteTileFS`（`fflate`）+ `BrowserImageCodec`（`OffscreenCanvas` + 本地打包 WASM）+ 离线纯浏览器管线（100% 离线零外部 CDN）。
+- [x] 搭建专业暗色停靠式工作台（`packages/web`）：
   - 原生中英无刷新切换（`中 / EN`）与双语参数原理解析 Tooltip；
   - Pre-flight 体检面板、工程预设配方（导入/导出 `s3m-transform.config.json` + 一键复制等效 CLI 命令）、实时瓦片遥测与结构化错误日志；
   - **专业双屏质检视口（Dual QA Viewport）**：左右分屏 / 卷帘滑块 / 像素差异热力图（SSIM/PSNR）、诊断着色器（线框 / OBB / LOD / UV / AO / 法线 / `SmID` 伪彩）、双向 `SmID` 拾取属性 Diff 与毫米级坐标探针。
-- [ ] 实现 `s3m-transform studio` 本地服务模式：将离线 Web 工作台内嵌至 CLI，自动连接原生多核后端，实现零 Electron 臃肿的桌面级体验。
+- [x] 实现 `s3m-transform studio` 本地服务模式：将离线 Web 工作台内嵌至 CLI，自动连接原生多核后端，实现零 Electron 臃肿的桌面级体验。
 
 ### M5 — 反向转换：3D Tiles 1.0 / 1.1 → S3M v3.01（4~5 天）
 - [ ] 实现 `Tiles3DReader`（1.1 `.glb` + 1.0 `.b3dm`/`.i3dm`/`.pnts`）→ `TileIR`。

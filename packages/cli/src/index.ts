@@ -26,6 +26,7 @@ import {
 } from '@s3m-transform/core';
 import { NodeTileFS } from './nodeFs.ts';
 import { SharpImageCodec } from './nodeCodec.ts';
+import { startStudioServer } from './studio.ts';
 
 export function detectCliLocale(argv: readonly string[]): Locale {
   const langIdx = argv.indexOf('--lang');
@@ -77,6 +78,8 @@ const VALUE_FLAGS = new Set([
   '--token',
   '--lang',
   '--format',
+  '--port',
+  '--host',
 ]);
 
 function getFlagValue(argv: readonly string[], flag: string): string | undefined {
@@ -123,6 +126,19 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   const format = getFlagValue(argv, '--format') === 'json' ? 'json' : 'text';
   const token = getFlagValue(argv, '--token');
+
+  if (argv[0] === 'studio') {
+    const port = Number(getFlagValue(argv, '--port') ?? '4310');
+    const host = getFlagValue(argv, '--host') ?? '127.0.0.1';
+    startStudioServer({
+      port: Number.isFinite(port) ? port : 4310,
+      host,
+      locale,
+    });
+    // Keep server process alive until terminated
+    await new Promise<void>(() => {});
+    return 0;
+  }
 
   if (argv[0] === 'inspect') {
     const inputPath = argv[1];

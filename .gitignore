@@ -5,6 +5,7 @@ coverage/
 *.tsbuildinfo
 *.tmp
 out-*/
+.studio-jobs/
 verify-report.json
 verify-report.html
 .s3m-transform.state.json

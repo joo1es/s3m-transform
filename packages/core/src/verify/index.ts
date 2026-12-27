@@ -1,5 +1,5 @@
 /// <reference path="./gltf-validator.d.ts" />
-import validator from 'gltf-validator';
+import * as validatorNs from 'gltf-validator';
 import { TransformError, type DiagnosticRecord } from '../errors/index.ts';
 import type { TileFS } from '../fs/index.ts';
 import type { Locale } from '../i18n/index.ts';
@@ -119,7 +119,12 @@ export async function verify3dTilesOutput(options: VerifyOptions): Promise<Audit
     const sampleMessages: string[] = [];
 
     if (runGltfValidator) {
-      const report = await validator.validateBytes(bytes, {
+      const validateBytes =
+        validatorNs.validateBytes ??
+        (validatorNs as unknown as { default?: { validateBytes?: typeof validatorNs.validateBytes } }).default
+          ?.validateBytes;
+      if (!validateBytes) throw new Error('gltf-validator validateBytes unavailable');
+      const report = await validateBytes(bytes, {
         // Ignore non-standard custom glTF attributes from OGC extensions (_FEATURE_ID_0, _SCALE, _ROTATION, _OPACITY)
         ignoredIssues: ['MESH_PRIMITIVE_ATTRIBUTES_NON_STANDARD', 'UNSUPPORTED_EXTENSION'],
       });

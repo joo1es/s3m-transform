@@ -7,6 +7,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/cli/tsconfig.json && tsc --noEmit -p packages/web/tsconfig.json && tsc --noEmit -p tsconfig.tests.json",
+    "build:web": "bun packages/web/build.ts",
+    "studio": "bun packages/cli/src/index.ts studio",
     "test": "bun test ./tests/unit",
     "test:all": "bun test ./tests"
   },

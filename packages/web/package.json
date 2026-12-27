@@ -5,9 +5,15 @@
   "description": "Offline air-gapped bilingual GIS/DCC workbench for s3m-transform.",
   "type": "module",
   "dependencies": {
-    "@s3m-transform/core": "workspace:*"
+    "@s3m-transform/core": "workspace:*",
+    "fflate": "^0.8.4",
+    "three": "^0.188.0"
   },
   "scripts": {
+    "build": "bun build.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/three": "^0.188.0"
   }
 }
