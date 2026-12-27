@@ -91,7 +91,13 @@ await writeFile(
 await mkdir(path.join(CLI_DIR, 'web-dist'), { recursive: true });
 await cp(WEB_DIST, path.join(CLI_DIR, 'web-dist'), { recursive: true });
 await cp(path.join(REPO_ROOT, 'LICENSE'), path.join(CLI_DIR, 'LICENSE'));
-await cp(path.join(REPO_ROOT, 'README.md'), path.join(CLI_DIR, 'README.md'));
+
+// Rewrite relative image & doc links to absolute GitHub URLs so images & links render cleanly on npmjs.com
+const rawReadme = await readFile(path.join(REPO_ROOT, 'README.md'), 'utf8');
+const npmReadme = rawReadme
+  .replace(/\]\(\.\/docs\/assets\//g, '](https://raw.githubusercontent.com/joo1es/s3m-transform/main/docs/assets/')
+  .replace(/\]\(\.\/([A-Za-z0-9._-]+\.(?:md)|LICENSE)\)/g, '](https://github.com/joo1es/s3m-transform/blob/main/$1)');
+await writeFile(path.join(CLI_DIR, 'README.md'), npmReadme);
 
 // 3. When invoked in CI Release (`--version 0.1.0`), stamp package version & strip workspace devDep
 if (releaseVersion) {
