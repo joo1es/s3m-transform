@@ -125,4 +125,10 @@ jobs:
 
       - name: Publish via npm Trusted Publishing (tokenless OIDC + automatic provenance)
         working-directory: packages/cli
-        run: npm publish --access public
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          if npm view "s3m-transform@${VER}" version >/dev/null 2>&1; then
+            echo "s3m-transform@${VER} is already published on npm — skipping duplicate publish."
+          else
+            npm publish --access public
+          fi

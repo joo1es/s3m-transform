@@ -2,6 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+[![npm version](https://img.shields.io/npm/v/s3m-transform.svg)](https://www.npmjs.com/package/s3m-transform)
 [![CI](https://github.com/joo1es/s3m-transform/actions/workflows/ci.yml/badge.svg)](https://github.com/joo1es/s3m-transform/actions/workflows/ci.yml)
 [![Air-Gapped Web Workbench](https://github.com/joo1es/s3m-transform/actions/workflows/pages.yml/badge.svg)](https://joo1es.github.io/s3m-transform/)
 [![Release](https://github.com/joo1es/s3m-transform/actions/workflows/release.yml/badge.svg)](https://github.com/joo1es/s3m-transform/releases)
