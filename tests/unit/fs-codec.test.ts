@@ -6,6 +6,7 @@ import {
   joinRelPath,
   normalizeRelPath,
 } from '../../packages/core/src/fs/index.ts';
+import { HttpReadTileFS, encodeTileUrlPath } from '../../packages/core/src/fs/httpFs.ts';
 import {
   cropRawImage,
   isGrayscaleImage,
@@ -89,5 +90,44 @@ describe('ImageCodec pure RGBA utilities', () => {
       12, 12, 12, 255,
     ]);
     expect(isGrayscaleImage({ width: 2, height: 2, rgba: colorRgba, hasAlpha: false })).toBe(false);
+  });
+});
+
+describe('HttpReadTileFS iServer & browser fetch resilience', () => {
+  test('encodes + and spaces in URL paths while preserving query string', () => {
+    expect(
+      encodeTileUrlPath('https://example.com/datas/Config/Tile_+002_+001/Tile_+002_+001.s3m?token=a+b'),
+    ).toBe('https://example.com/datas/Config/Tile_%2B002_%2B001/Tile_%2B002_%2B001.s3m?token=a+b');
+  });
+
+  test('falls back to iServer data/path/ and retries transient 502 responses', async () => {
+    const seen: string[] = [];
+    let attempt = 0;
+    const fs = new HttpReadTileFS({
+      baseUrl: 'https://example.com/rest/realspace/datas/Config',
+      maxRetries: 2,
+      async fetchFn(url) {
+        seen.push(url);
+        if (!url.includes('/data/path/')) {
+          return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+        }
+        attempt++;
+        if (attempt === 1) {
+          return { ok: false, status: 502, async arrayBuffer() { return new ArrayBuffer(0); } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() { return new Uint8Array([7, 8, 9]).buffer; },
+        };
+      },
+    });
+
+    const b1 = await fs.readBytes('Tile_+002_+001/Tile_+002_+001_L16_0.s3m');
+    expect(Array.from(b1!)).toEqual([7, 8, 9]);
+    // Second tile should immediately try data/path/ first (adaptive routing)
+    const b2 = await fs.readBytes('Tile_+002_+001/Tile_+002_+001_L17_0.s3m');
+    expect(Array.from(b2!)).toEqual([7, 8, 9]);
+    expect(seen[seen.length - 1]).toContain('/data/path/Tile_%2B002_%2B001/Tile_%2B002_%2B001_L17_0.s3m');
   });
 });
