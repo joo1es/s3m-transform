@@ -1,14 +1,23 @@
 #!/usr/bin/env bun
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import {
+  Archive3tzTileFS,
+  HttpReadTileFS,
   convertS3mTo3dTiles,
   createTranslator,
   inspectS3mDataset,
+  parseRoiGeoJson,
   resolveLocale,
   type BakeMode,
+  type DiagnosticRecord,
+  type ErrorPolicy,
   type Locale,
+  type MeshCompressionMode,
+  type SpatialRoi,
   type TargetTextureFormat,
+  type TileFS,
 } from '@s3m-transform/core';
 import { NodeTileFS } from './nodeFs.ts';
 import { SharpImageCodec } from './nodeCodec.ts';
@@ -28,20 +37,67 @@ export function formatCliHelp(locale: Locale): string {
     '',
     tr('cli.help.usage'),
     '',
-    `  inspect <input.scp>       ${tr('ui.panel.inspector')}`,
-    `  --to <format>             ${tr('cli.help.to')}`,
-    `  --texture <webp|png|jpeg> Texture format (default: webp)`,
-    `  --bake-mode <mode>        auto | occlusion | bake-diffuse`,
-    `  --format <text|json>      text | json`,
-    `  --verify                  ${tr('cli.help.verify')}`,
-    `  --lang <zh|en>            ${tr('cli.help.lang')}`,
-    `  studio                    ${tr('cli.help.studio')}`,
+    `  inspect <input.scp|url>           ${tr('ui.panel.inspector')}`,
+    `  --to <3dtiles|3tz>                ${tr('cli.help.to')}`,
+    `  --texture <webp|png|jpeg|ktx2-uastc|ktx2-etc1s>`,
+    `  --mesh <none|quantize|meshopt>    Geometry compression (default: none)`,
+    `  --bake-mode <auto|occlusion|bake-diffuse>`,
+    `  --height-offset <meters>          Vertical datum offset`,
+    `  --roi <geojson-path|minLon,minLat,maxLon,maxLat>`,
+    `  --on-error <fail|skip|repair>     Dirty-data error policy (default: repair)`,
+    `  --token <token>                   Optional iServer auth token for HTTP URLs`,
+    `  --format <text|json>              Output format`,
+    `  --verify                          ${tr('cli.help.verify')}`,
+    `  --lang <zh|en>                    ${tr('cli.help.lang')}`,
+    `  studio                            ${tr('cli.help.studio')}`,
   ].join('\n');
 }
+
+const VALUE_FLAGS = new Set([
+  '--to',
+  '--texture',
+  '--quality',
+  '--mesh',
+  '--bake-mode',
+  '--height-offset',
+  '--roi',
+  '--on-error',
+  '--token',
+  '--lang',
+  '--format',
+]);
 
 function getFlagValue(argv: readonly string[], flag: string): string | undefined {
   const idx = argv.indexOf(flag);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+}
+
+function openInputFs(inputPath: string, token?: string): { inputFs: TileFS; configRel: string } {
+  if (/^https?:\/\//i.test(inputPath)) {
+    const u = new URL(inputPath);
+    const parts = u.pathname.split('/');
+    const configRel = parts.pop() || 'config';
+    u.pathname = parts.join('/');
+    return {
+      inputFs: new HttpReadTileFS({ baseUrl: u.toString(), ...(token ? { token } : {}) }),
+      configRel,
+    };
+  }
+  const absInput = path.resolve(inputPath);
+  return {
+    inputFs: new NodeTileFS(path.dirname(absInput)),
+    configRel: path.basename(absInput),
+  };
+}
+
+async function loadRoi(rawRoi: string | undefined): Promise<SpatialRoi | undefined> {
+  if (!rawRoi) return undefined;
+  const parts = rawRoi.split(',').map(Number);
+  if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+    return parseRoiGeoJson(parts);
+  }
+  const text = await readFile(path.resolve(rawRoi), 'utf8');
+  return parseRoiGeoJson(JSON.parse(text));
 }
 
 export async function runCli(argv: readonly string[]): Promise<number> {
@@ -54,6 +110,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   const format = getFlagValue(argv, '--format') === 'json' ? 'json' : 'text';
+  const token = getFlagValue(argv, '--token');
 
   if (argv[0] === 'inspect') {
     const inputPath = argv[1];
@@ -61,13 +118,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       console.error(formatCliHelp(locale));
       return 1;
     }
-    const absInput = path.resolve(inputPath);
-    const inputFs = new NodeTileFS(path.dirname(absInput));
-    const report = await inspectS3mDataset(inputFs, path.basename(absInput), { locale });
+    const { inputFs, configRel } = openInputFs(inputPath, token);
+    const report = await inspectS3mDataset(inputFs, configRel, { locale });
     if (format === 'json') {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(`[${tr('ui.panel.inspector')}] ${absInput}`);
+      console.log(`[${tr('ui.panel.inspector')}] ${inputPath}`);
       console.log(`  Version:    ${report.version ?? 'unknown'} (${report.dataType ?? 'Model'})`);
       console.log(`  Encoding:   ${report.encoding}`);
       console.log(`  CRS:        ${report.spatialRef.crs ?? 'unspecified'} (unit=${report.spatialRef.unit ?? 'Degree'})`);
@@ -80,48 +136,66 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     return 0;
   }
 
-  // Default convert command: <input.scp> <outputDir>
   const positional = argv.filter((arg, idx) => {
     if (arg.startsWith('-')) return false;
     const prev = idx > 0 ? argv[idx - 1] : undefined;
-    if (prev && ['--to', '--texture', '--quality', '--bake-mode', '--lang', '--format'].includes(prev)) {
-      return false;
-    }
+    if (prev && VALUE_FLAGS.has(prev)) return false;
     return true;
   });
 
   const inputPath = positional[0];
-  const outputDir = positional[1];
-  if (!inputPath || !outputDir) {
+  const outputPath = positional[1];
+  if (!inputPath || !outputPath) {
     console.error(formatCliHelp(locale));
     return 1;
   }
 
-  const absInput = path.resolve(inputPath);
-  const absOutput = path.resolve(outputDir);
+  const toFormat = (getFlagValue(argv, '--to') ?? (outputPath.toLowerCase().endsWith('.3tz') ? '3tz' : '3dtiles')).toLowerCase();
   const textureFormat = (getFlagValue(argv, '--texture') ?? 'webp') as TargetTextureFormat;
   const quality = Number(getFlagValue(argv, '--quality') ?? '90');
   const bakeMode = (getFlagValue(argv, '--bake-mode') ?? 'auto') as BakeMode;
+  const meshCompression = (getFlagValue(argv, '--mesh') ?? 'none') as MeshCompressionMode;
+  const errorPolicy = (getFlagValue(argv, '--on-error') ?? 'repair') as ErrorPolicy;
+  const heightOffset = Number(getFlagValue(argv, '--height-offset') ?? '0');
+  const roi = await loadRoi(getFlagValue(argv, '--roi'));
 
   if (format === 'text') {
-    console.log(tr('cli.status.starting', { direction: 'S3M -> 3D Tiles 1.1' }));
+    console.log(tr('cli.status.starting', { direction: toFormat === '3tz' ? 'S3M -> 3D Tiles 1.1 (.3tz)' : 'S3M -> 3D Tiles 1.1' }));
   }
 
-  const inputFs = new NodeTileFS(path.dirname(absInput));
-  const outputFs = new NodeTileFS(absOutput);
-  const codec = new SharpImageCodec();
+  const { inputFs, configRel } = openInputFs(inputPath, token);
+  const absOutput = path.resolve(outputPath);
+  const archiveFs = toFormat === '3tz' ? new Archive3tzTileFS() : null;
+  const outputFs: TileFS = archiveFs ?? new NodeTileFS(absOutput);
+  const codecWarnings: DiagnosticRecord[] = [];
+  const codec = new SharpImageCodec({
+    locale,
+    onWarning: (d) => codecWarnings.push(d),
+  });
 
   const summary = await convertS3mTo3dTiles({
     inputFs,
     outputFs,
-    configPath: path.basename(absInput),
+    configPath: configRel,
     imageCodec: codec,
     inflate: (data) => new Uint8Array(inflateSync(data)),
     locale,
     textureFormat,
     textureQuality: Number.isFinite(quality) ? quality : 90,
     bakeMode,
+    meshCompression,
+    errorPolicy,
+    heightOffset: Number.isFinite(heightOffset) ? heightOffset : 0,
+    ...(roi ? { roi } : {}),
   });
+
+  if (archiveFs) {
+    const outFile = absOutput.toLowerCase().endsWith('.3tz') ? absOutput : `${absOutput}.3tz`;
+    await mkdir(path.dirname(outFile), { recursive: true });
+    await writeFile(outFile, archiveFs.finalize());
+  }
+
+  const allWarnings = [...summary.warnings, ...codecWarnings];
 
   if (format === 'json') {
     console.log(
@@ -129,13 +203,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         {
           tilesConverted: summary.tilesConverted,
           tilesMissing: summary.tilesMissing,
+          tilesPrunedByRoi: summary.tilesPrunedByRoi,
+          externalSubtreesWritten: summary.externalSubtreesWritten,
           totalTriangles: summary.totalTriangles,
           totalVertices: summary.totalVertices,
+          totalInstancedMeshes: summary.totalInstancedMeshes,
+          totalInstances: summary.totalInstances,
           totalSubAtlasSplits: summary.totalSubAtlasSplits,
           totalTexturesEncoded: summary.totalTexturesEncoded,
           uniqueSmIds: summary.uniqueSmIds.length,
           elapsedMs: summary.elapsedMs,
-          warnings: summary.warnings,
+          warnings: allWarnings,
         },
         null,
         2,
@@ -150,9 +228,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       }),
     );
     console.log(
-      `  Triangles: ${summary.totalTriangles} | Vertices: ${summary.totalVertices} | Sub-Atlas Splits: ${summary.totalSubAtlasSplits} | Textures: ${summary.totalTexturesEncoded} | SmIDs: ${summary.uniqueSmIds.length}`,
+      `  Triangles: ${summary.totalTriangles} | Instanced: ${summary.totalInstancedMeshes} (${summary.totalInstances} inst) | Sub-Atlas Splits: ${summary.totalSubAtlasSplits} | Textures: ${summary.totalTexturesEncoded} | SmIDs: ${summary.uniqueSmIds.length}`,
     );
-    for (const w of summary.warnings) {
+    for (const w of allWarnings) {
       console.log(`  [${w.severity.toUpperCase()} ${w.code}] ${w.message}`);
     }
   }

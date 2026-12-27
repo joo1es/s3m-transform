@@ -1,7 +1,16 @@
 import { Document, WebIO, type Material, type Texture, type TypedArray } from '@gltf-transform/core';
 import {
-  cropRawImage,
+  EXTMeshGPUInstancing,
+  EXTMeshoptCompression,
+  KHRMeshQuantization,
+  KHRTextureBasisu,
+} from '@gltf-transform/extensions';
+import { quantize } from '@gltf-transform/functions';
+import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer';
+import {
+  compositeMultiplyBake,
   flipRawImageY,
+  hasTransparentPixels,
   isGrayscaleImage,
   type ImageCodec,
   type RawImage,
@@ -10,8 +19,14 @@ import {
 import {
   applyRtcCentering,
   computeRtcCenter,
+  decomposeMat4Trs,
+  multiplyMat4,
   obbFromMinMax,
+  s3mRowMajor3x4ToMat4,
+  transformPointMat4,
+  zUpToYUpMatrix4,
   zUpToYUpPoint,
+  type Mat4,
   type ObbBox,
   type Vec3,
 } from '../math/index.ts';
@@ -27,11 +42,15 @@ import {
 import { splitTrianglesByTexCoordZ, type SubTileSpec } from '../transforms/subAtlas.ts';
 
 export type BakeMode = 'auto' | 'occlusion' | 'bake-diffuse';
+export type MeshCompressionMode = 'none' | 'quantize' | 'meshopt';
+export type ErrorPolicy = 'fail' | 'skip' | 'repair';
 
 export interface TileGlbOptions {
   readonly textureFormat?: TargetTextureFormat;
   readonly textureQuality?: number;
   readonly bakeMode?: BakeMode;
+  readonly meshCompression?: MeshCompressionMode;
+  readonly errorPolicy?: ErrorPolicy;
   /** Threshold distance (m) above which RTC local centering is applied (default 100m). */
   readonly rtcThresholdMeters?: number;
 }
@@ -41,9 +60,12 @@ export interface TileGlbResult {
   readonly enuBounds: ObbBox | null;
   readonly triangleCount: number;
   readonly vertexCount: number;
+  readonly instancedMeshes: number;
+  readonly totalInstances: number;
   readonly smIds: readonly number[];
   readonly subAtlasSplits: number;
   readonly texturesEncoded: number;
+  readonly repairedPrimitives: number;
 }
 
 const GLTF_REPEAT = 10497;
@@ -87,7 +109,6 @@ function isIdentityMatrix(m: readonly number[] | null | undefined): boolean {
   return true;
 }
 
-/** Compute inverse-transpose 3x3 normal matrix from column-major 4x4 matrix. */
 function computeNormalMat3(m: readonly number[]): Float64Array {
   const a00 = m[0]!, a10 = m[1]!, a20 = m[2]!;
   const a01 = m[4]!, a11 = m[5]!, a21 = m[6]!;
@@ -101,7 +122,6 @@ function computeNormalMat3(m: readonly number[]): Float64Array {
     return new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
   }
   const invDet = 1 / det;
-  // Transpose of inverse = cofactor matrix / det (column-major)
   return new Float64Array([
     b01 * invDet,
     b11 * invDet,
@@ -163,11 +183,62 @@ function isAllWhiteVertexColor(colors: Float32Array | undefined): boolean {
   return true;
 }
 
+function uvsAlignedUnitRange(uv0: Float32Array | undefined, uv1: Float32Array | undefined): boolean {
+  if (!uv0 || !uv1 || uv0.length !== uv1.length || uv0.length === 0) return false;
+  for (let i = 0; i < uv0.length; i++) {
+    const a = uv0[i]!;
+    const b = uv1[i]!;
+    if (a < -0.02 || a > 1.02 || Math.abs(a - b) > 0.02) return false;
+  }
+  return true;
+}
+
+/**
+ * Sanitize degenerate / out-of-range / NaN triangles according to errorPolicy.
+ */
+function sanitizeTriangleIndices(
+  positions: Float32Array,
+  indices: Uint32Array,
+  errorPolicy: ErrorPolicy,
+): { indices: Uint32Array; repaired: number } {
+  const vc = Math.floor(positions.length / 3);
+  const triCount = Math.floor(indices.length / 3);
+  const clean: number[] = [];
+  let bad = 0;
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices[t * 3]!;
+    const i1 = indices[t * 3 + 1]!;
+    const i2 = indices[t * 3 + 2]!;
+    if (i0 >= vc || i1 >= vc || i2 >= vc || i0 === i1 || i1 === i2 || i0 === i2) {
+      bad++;
+      continue;
+    }
+    const x0 = positions[i0 * 3]!, y0 = positions[i0 * 3 + 1]!, z0 = positions[i0 * 3 + 2]!;
+    const x1 = positions[i1 * 3]!, y1 = positions[i1 * 3 + 1]!, z1 = positions[i1 * 3 + 2]!;
+    const x2 = positions[i2 * 3]!, y2 = positions[i2 * 3 + 1]!, z2 = positions[i2 * 3 + 2]!;
+    if (
+      !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1) ||
+      !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)
+    ) {
+      bad++;
+      continue;
+    }
+    clean.push(i0, i1, i2);
+  }
+
+  if (bad === 0) return { indices, repaired: 0 };
+  if (errorPolicy === 'fail') {
+    throw new Error(`Found ${bad} invalid/NaN/degenerate triangle(s) under strict error policy`);
+  }
+  return { indices: new Uint32Array(clean), repaired: bad };
+}
+
 async function decodeS3mTextureToRaw(tex: S3MTexture, codec: ImageCodec): Promise<RawImage | null> {
   if (!tex || !tex.width || !tex.height || !tex.data || tex.data.byteLength === 0) {
     return null;
   }
-  // If WebP compressed in Node/Bun (no createImageBitmap), route directly through ImageCodec
   const isWebpMagic =
     tex.data.byteLength >= 12 &&
     tex.data[0] === 0x52 &&
@@ -190,9 +261,6 @@ async function decodeS3mTextureToRaw(tex: S3MTexture, codec: ImageCodec): Promis
       rgba: decoded.rgba,
       hasAlpha: decoded.hasAlpha,
     };
-    // DXTTextureDecode internally writes rows bottom-to-top (height - 1 - sy), which cancels out
-    // only when tex.flipY is true (S3MBLOCK). For standard S3M v1/v2/v3 DXT & CRN textures
-    // (tex.flipY falsy), un-flip Y so row 0 aligns with DXT block row 0 (yTran = 0 / glTF v = 0).
     const needsDxtUnflip =
       !tex.flipY && (decoded.kind.startsWith('dxt') || decoded.kind.startsWith('crn'));
     return needsDxtUnflip ? flipRawImageY(raw) : raw;
@@ -211,10 +279,11 @@ function extractSubImage(raw: RawImage, spec: SubTileSpec, codec: ImageCodec): R
 
 /**
  * Convert a parsed S3M tile into a standard glTF 2.0 binary (.glb) buffer:
- * - Applies geode matrices in float64 precision
+ * - Supports GPU instancing (`instanceMode = 16/17`) via `EXT_mesh_gpu_instancing`
  * - Splits TextureCoordMatrix sub-atlases losslessly into standard REPEAT sub-textures
- * - Maps dual-texture baked shadows (unit[1] + uv1 + optional aSecTexCoordZ) to glTF occlusionTexture
- * - Converts Z-up ENU -> glTF Y-up with automatic RTC local centering to prevent float32 jitter
+ * - Preserves dual-texture baked shadows via `occlusionTexture` or `bake-diffuse` compositing
+ * - Converts Z-up ENU -> glTF Y-up with automatic RTC local centering
+ * - Optional KHR_mesh_quantization & EXT_meshopt_compression
  * - Preserves SmIDs via _FEATURE_ID_0
  */
 export async function convertS3mTileToGlb(
@@ -225,13 +294,30 @@ export async function convertS3mTileToGlb(
   const textureFormat: TargetTextureFormat = options.textureFormat ?? 'webp';
   const textureQuality = options.textureQuality ?? 90;
   const bakeMode: BakeMode = options.bakeMode ?? 'auto';
+  const meshCompression: MeshCompressionMode = options.meshCompression ?? 'none';
+  const errorPolicy: ErrorPolicy = options.errorPolicy ?? 'repair';
   const rtcThreshold = options.rtcThresholdMeters ?? 100;
 
   const geom = assembleTileGeometry(tile, { batching: false, dedupeCoincident: false });
   const materialMap = parseS3mMaterials(tile.materials);
 
-  // First pass: collect ENU bounds & prepare float64 Y-up positions across all triangle primitives
-  interface PreparedPrimitive {
+  interface InstancedPrep {
+    readonly prim: PrimitiveData;
+    readonly matInfo: S3mMaterialInfo | undefined;
+    readonly localPosYUp: Float32Array;
+    readonly localNormYUp?: Float32Array;
+    readonly uv0?: Float32Array;
+    readonly uv1?: Float32Array;
+    readonly colors?: Float32Array;
+    readonly texCoordZ?: Float32Array;
+    readonly secTexCoordZ?: Float32Array;
+    readonly indices: Uint32Array;
+    readonly instanceWorldYUp: Mat4[];
+    readonly instanceBatchIds?: Float32Array;
+    readonly instanceColors?: Float32Array;
+  }
+
+  interface StaticPrep {
     readonly prim: PrimitiveData;
     readonly matInfo: S3mMaterialInfo | undefined;
     readonly posYUpF64: Float64Array;
@@ -247,18 +333,29 @@ export async function convertS3mTileToGlb(
 
   let enuMinX = Infinity, enuMinY = Infinity, enuMinZ = Infinity;
   let enuMaxX = -Infinity, enuMaxY = -Infinity, enuMaxZ = -Infinity;
-  const prepared: PreparedPrimitive[] = [];
+  const expandEnu = (x: number, y: number, z: number): void => {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    if (x < enuMinX) enuMinX = x;
+    if (x > enuMaxX) enuMaxX = x;
+    if (y < enuMinY) enuMinY = y;
+    if (y > enuMaxY) enuMaxY = y;
+    if (z < enuMinZ) enuMinZ = z;
+    if (z > enuMaxZ) enuMaxZ = z;
+  };
+
+  const staticPreps: StaticPrep[] = [];
+  const instancedPreps: InstancedPrep[] = [];
   const smIdSet = new Set<number>();
+  let repairedPrimitives = 0;
 
   for (const prim of geom.primitives) {
-    // M1 covers standard triangle meshes (primitiveType = 4)
     if (prim.primitiveType !== 4 || prim.vertexCount === 0) continue;
 
     const rawPos = attrToFloat32(prim.attributes.position, 3);
     if (!rawPos) continue;
 
     const rawIndices = prim.index;
-    const indices = rawIndices
+    const baseIndices = rawIndices
       ? rawIndices instanceof Uint32Array
         ? rawIndices
         : new Uint32Array(rawIndices)
@@ -268,8 +365,132 @@ export async function convertS3mTileToGlb(
           return seq;
         })();
 
-    if (indices.length < 3) continue;
+    const sanitized = sanitizeTriangleIndices(rawPos, baseIndices, errorPolicy);
+    if (sanitized.repaired > 0) repairedPrimitives += sanitized.repaired;
+    if (sanitized.indices.length < 3) continue;
 
+    const uv0 = attrToFloat32(prim.attributes.uv, 2);
+    const uv1 = attrToFloat32(prim.attributes.uv1, 2);
+    const colors = attrToFloat32(prim.attributes.aColor, 4);
+    const batchIds = attrToFloat32(prim.attributes.aBatchId, 1);
+    const texCoordZ = attrToFloat32(prim.attributes.aTexCoordZ, 1);
+    const secTexCoordZ = attrToFloat32(prim.attributes.aSecTexCoordZ, 1);
+    const matId = prim.passNames[0];
+    const matInfo = matId ? materialMap.get(matId) : undefined;
+
+    // Check if GPU instanced (instanceMode = 16 or 17)
+    const geo = tile.geoPackage?.[prim.skeletonName];
+    const vp = geo?.vertexPackage;
+    const isGpuInstanced =
+      !!vp &&
+      vp.instanceIndex !== -1 &&
+      (vp.instanceMode === 16 || vp.instanceMode === 17) &&
+      !!vp.instanceBuffer &&
+      (vp.instanceCount ?? 0) > 0;
+
+    if (isGpuInstanced && vp && vp.instanceBuffer) {
+      const count = vp.instanceCount;
+      const stride = vp.instanceMode;
+      const f32 = new Float32Array(
+        vp.instanceBuffer.buffer,
+        vp.instanceBuffer.byteOffset,
+        count * stride,
+      );
+
+      // Base mesh local AABB in Z-up ENU
+      let lMinX = Infinity, lMinY = Infinity, lMinZ = Infinity;
+      let lMaxX = -Infinity, lMaxY = -Infinity, lMaxZ = -Infinity;
+      const localPosYUp = new Float32Array(prim.vertexCount * 3);
+      for (let i = 0; i < prim.vertexCount; i++) {
+        const ex = rawPos[i * 3]!, ey = rawPos[i * 3 + 1]!, ez = rawPos[i * 3 + 2]!;
+        if (ex < lMinX) lMinX = ex;
+        if (ex > lMaxX) lMaxX = ex;
+        if (ey < lMinY) lMinY = ey;
+        if (ey > lMaxY) lMaxY = ey;
+        if (ez < lMinZ) lMinZ = ez;
+        if (ez > lMaxZ) lMaxZ = ez;
+        const [gx, gy, gz] = zUpToYUpPoint([ex, ey, ez]);
+        localPosYUp[i * 3] = gx;
+        localPosYUp[i * 3 + 1] = gy;
+        localPosYUp[i * 3 + 2] = gz;
+      }
+
+      const localCorners: Vec3[] = [
+        [lMinX, lMinY, lMinZ], [lMaxX, lMinY, lMinZ], [lMinX, lMaxY, lMinZ], [lMaxX, lMaxY, lMinZ],
+        [lMinX, lMinY, lMaxZ], [lMaxX, lMinY, lMaxZ], [lMinX, lMaxY, lMaxZ], [lMaxX, lMaxY, lMaxZ],
+      ];
+
+      let localNormYUp: Float32Array | undefined;
+      const rawNorm = attrToFloat32(prim.attributes.normal, 3);
+      if (rawNorm) {
+        localNormYUp = new Float32Array(prim.vertexCount * 3);
+        for (let i = 0; i < prim.vertexCount; i++) {
+          const [gnx, gny, gnz] = zUpToYUpPoint([rawNorm[i * 3]!, rawNorm[i * 3 + 1]!, rawNorm[i * 3 + 2]!]);
+          const len = Math.hypot(gnx, gny, gnz);
+          localNormYUp[i * 3] = len > 1e-8 ? gnx / len : 0;
+          localNormYUp[i * 3 + 1] = len > 1e-8 ? gny / len : 1;
+          localNormYUp[i * 3 + 2] = len > 1e-8 ? gnz / len : 0;
+        }
+      }
+
+      const hasGeodeMat = !isIdentityMatrix(prim.matrix);
+      const geodeMat = hasGeodeMat && prim.matrix ? (prim.matrix as unknown as Mat4) : null;
+      const instanceWorldYUp: Mat4[] = [];
+      let hasNonWhiteInstColor = false;
+      const instColors = stride >= 16 ? new Float32Array(count * 4) : undefined;
+
+      for (let i = 0; i < count; i++) {
+        const instMatEnu = s3mRowMajor3x4ToMat4(f32, i * stride);
+        const worldEnu = geodeMat ? multiplyMat4(geodeMat, instMatEnu) : instMatEnu;
+        for (const c of localCorners) {
+          const [wx, wy, wz] = transformPointMat4(worldEnu, c);
+          expandEnu(wx, wy, wz);
+        }
+        instanceWorldYUp.push(zUpToYUpMatrix4(worldEnu));
+
+        if (instColors) {
+          const o = i * stride;
+          const r = Number.isFinite(f32[o + 12]) ? f32[o + 12]! : 1;
+          const g = Number.isFinite(f32[o + 13]) ? f32[o + 13]! : 1;
+          const b = Number.isFinite(f32[o + 14]) ? f32[o + 14]! : 1;
+          const a = stride >= 17 && Number.isFinite(f32[o + 15]) ? f32[o + 15]! : 1;
+          instColors[i * 4] = r;
+          instColors[i * 4 + 1] = g;
+          instColors[i * 4 + 2] = b;
+          instColors[i * 4 + 3] = a;
+          if (Math.abs(r - 1) > 1 / 255 || Math.abs(g - 1) > 1 / 255 || Math.abs(b - 1) > 1 / 255 || Math.abs(a - 1) > 1 / 255) {
+            hasNonWhiteInstColor = true;
+          }
+        }
+      }
+
+      const instBatch = vp.instanceBatchIds;
+      if (instBatch) {
+        for (let i = 0; i < instBatch.length; i++) {
+          const id = Math.round(instBatch[i]!);
+          if (id >= 0) smIdSet.add(id);
+        }
+      }
+
+      instancedPreps.push({
+        prim,
+        matInfo,
+        localPosYUp,
+        ...(localNormYUp ? { localNormYUp } : {}),
+        ...(uv0 ? { uv0 } : {}),
+        ...(uv1 ? { uv1 } : {}),
+        ...(colors ? { colors } : {}),
+        ...(texCoordZ ? { texCoordZ } : {}),
+        ...(secTexCoordZ ? { secTexCoordZ } : {}),
+        indices: sanitized.indices,
+        instanceWorldYUp,
+        ...(instBatch ? { instanceBatchIds: instBatch } : {}),
+        ...(instColors && hasNonWhiteInstColor ? { instanceColors: instColors } : {}),
+      });
+      continue;
+    }
+
+    // Standard non-instanced static primitive
     const hasMat = !isIdentityMatrix(prim.matrix);
     const m = prim.matrix;
     const normMat = hasMat && m ? computeNormalMat3(m) : null;
@@ -287,12 +508,7 @@ export async function convertS3mTileToGlb(
         ey = ty;
         ez = tz;
       }
-      if (ex < enuMinX) enuMinX = ex;
-      if (ex > enuMaxX) enuMaxX = ex;
-      if (ey < enuMinY) enuMinY = ey;
-      if (ey > enuMaxY) enuMaxY = ey;
-      if (ez < enuMinZ) enuMinZ = ez;
-      if (ez > enuMaxZ) enuMaxZ = ez;
+      expandEnu(ex, ey, ez);
 
       const [gx, gy, gz] = zUpToYUpPoint([ex, ey, ez]);
       posYUpF64[i * 3] = gx;
@@ -318,24 +534,11 @@ export async function convertS3mTileToGlb(
         }
         const [gnx, gny, gnz] = zUpToYUpPoint([nx, ny, nz]);
         const len = Math.hypot(gnx, gny, gnz);
-        if (len > 1e-8) {
-          normalsYUp[i * 3] = gnx / len;
-          normalsYUp[i * 3 + 1] = gny / len;
-          normalsYUp[i * 3 + 2] = gnz / len;
-        } else {
-          normalsYUp[i * 3] = 0;
-          normalsYUp[i * 3 + 1] = 1;
-          normalsYUp[i * 3 + 2] = 0;
-        }
+        normalsYUp[i * 3] = len > 1e-8 ? gnx / len : 0;
+        normalsYUp[i * 3 + 1] = len > 1e-8 ? gny / len : 1;
+        normalsYUp[i * 3 + 2] = len > 1e-8 ? gnz / len : 0;
       }
     }
-
-    const uv0 = attrToFloat32(prim.attributes.uv, 2);
-    const uv1 = attrToFloat32(prim.attributes.uv1, 2);
-    const colors = attrToFloat32(prim.attributes.aColor, 4);
-    const batchIds = attrToFloat32(prim.attributes.aBatchId, 1);
-    const texCoordZ = attrToFloat32(prim.attributes.aTexCoordZ, 1);
-    const secTexCoordZ = attrToFloat32(prim.attributes.aSecTexCoordZ, 1);
 
     if (batchIds) {
       for (let i = 0; i < batchIds.length; i++) {
@@ -344,9 +547,7 @@ export async function convertS3mTileToGlb(
       }
     }
 
-    const matId = prim.passNames[0];
-    const matInfo = matId ? materialMap.get(matId) : undefined;
-    prepared.push({
+    staticPreps.push({
       prim,
       matInfo,
       posYUpF64,
@@ -357,7 +558,7 @@ export async function convertS3mTileToGlb(
       ...(batchIds ? { batchIds } : {}),
       ...(texCoordZ ? { texCoordZ } : {}),
       ...(secTexCoordZ ? { secTexCoordZ } : {}),
-      indices,
+      indices: sanitized.indices,
     });
   }
 
@@ -366,7 +567,6 @@ export async function convertS3mTileToGlb(
       ? obbFromMinMax([enuMinX, enuMinY, enuMinZ], [enuMaxX, enuMaxY, enuMaxZ])
       : null;
 
-  // Determine RTC center in Y-up glTF space
   let rtcCenter: Vec3 = [0, 0, 0];
   if (enuBounds) {
     const [cx, cy, cz] = zUpToYUpPoint([enuBounds[0], enuBounds[1], enuBounds[2]]);
@@ -375,7 +575,6 @@ export async function convertS3mTileToGlb(
     }
   }
 
-  // Build glTF Document
   const doc = new Document();
   doc.getRoot().getAsset().generator = 's3m-transform';
   const buffer = doc.createBuffer();
@@ -386,11 +585,11 @@ export async function convertS3mTileToGlb(
   }
   scene.addChild(rootNode);
 
-  // Decode & cache raw S3M textures + encoded glTF textures (deduplicated across buckets!)
   const rawTexCache = new Map<string, RawImage | null>();
   const gltfTexCache = new Map<string, Texture>();
   const gltfMatCache = new Map<string, Material>();
   let texturesEncoded = 0;
+  let usesKtx2 = false;
 
   const getRawTex = async (texId: string): Promise<RawImage | null> => {
     if (rawTexCache.has(texId)) return rawTexCache.get(texId) ?? null;
@@ -404,22 +603,24 @@ export async function convertS3mTileToGlb(
     return raw;
   };
 
+  const encodeAndCacheTex = async (cacheKey: string, img: RawImage): Promise<Texture> => {
+    const existing = gltfTexCache.get(cacheKey);
+    if (existing) return existing;
+    const encoded = await imageCodec.encode(img, textureFormat, textureQuality);
+    if (encoded.mimeType === 'image/ktx2') usesKtx2 = true;
+    const gltfTex = doc.createTexture(cacheKey).setImage(encoded.bytes).setMimeType(encoded.mimeType);
+    gltfTexCache.set(cacheKey, gltfTex);
+    texturesEncoded++;
+    return gltfTex;
+  };
+
   const getGltfTex = async (texId: string, subSpec: SubTileSpec): Promise<{ tex: Texture; raw: RawImage } | null> => {
     const rawFull = await getRawTex(texId);
     if (!rawFull) return null;
-    const cacheKey = `${texId}::${subSpec.key}`;
     const subImg = extractSubImage(rawFull, subSpec, imageCodec);
-    const existing = gltfTexCache.get(cacheKey);
-    if (existing) return { tex: existing, raw: subImg };
-
-    const encoded = await imageCodec.encode(subImg, textureFormat, textureQuality);
-    const gltfTex = doc
-      .createTexture(cacheKey)
-      .setImage(encoded.bytes)
-      .setMimeType(encoded.mimeType);
-    gltfTexCache.set(cacheKey, gltfTex);
-    texturesEncoded++;
-    return { tex: gltfTex, raw: subImg };
+    const cacheKey = `${texId}::${subSpec.key}`;
+    const tex = await encodeAndCacheTex(cacheKey, subImg);
+    return { tex, raw: subImg };
   };
 
   const getGltfMaterial = async (
@@ -428,8 +629,10 @@ export async function convertS3mTileToGlb(
     bakeSubTile: SubTileSpec,
     hasUv0: boolean,
     hasUv1: boolean,
+    alignedUniqueUv: boolean,
   ): Promise<Material> => {
-    const matKey = `${matInfo?.id ?? '__default__'}|${baseSubTile.key}|${bakeSubTile.key}|${hasUv0 ? 1 : 0}|${hasUv1 ? 1 : 0}`;
+    const canBakeDiffuse = bakeMode === 'bake-diffuse' && alignedUniqueUv;
+    const matKey = `${matInfo?.id ?? '__default__'}|${baseSubTile.key}|${bakeSubTile.key}|${hasUv0 ? 1 : 0}|${hasUv1 ? 1 : 0}|${canBakeDiffuse ? 'bd' : 'oc'}`;
     const cached = gltfMatCache.get(matKey);
     if (cached) return cached;
 
@@ -452,10 +655,40 @@ export async function convertS3mTileToGlb(
     const unit0 = matInfo?.units[0];
     const unit1 = matInfo?.units[1];
 
+    // If bake-diffuse with aligned [0,1] UVs, pre-multiply base * bake directly into baseColorTexture!
+    if (canBakeDiffuse && unit0 && unit1 && hasUv0 && hasUv1 && baseSubTile.mode !== 'white' && bakeSubTile.mode !== 'white') {
+      const raw0Full = await getRawTex(unit0.textureId);
+      const raw1Full = await getRawTex(unit1.textureId);
+      if (raw0Full && raw1Full) {
+        const sub0 = extractSubImage(raw0Full, baseSubTile, imageCodec);
+        const sub1 = extractSubImage(raw1Full, bakeSubTile, imageCodec);
+        const composited = compositeMultiplyBake(sub0, sub1);
+        const compKey = `${unit0.textureId}:${baseSubTile.key}*${unit1.textureId}:${bakeSubTile.key}`;
+        const compTex = await encodeAndCacheTex(compKey, composited);
+        mat.setBaseColorTexture(compTex);
+        if (mat.getAlphaMode() === 'OPAQUE' && hasTransparentPixels(composited)) {
+          mat.setAlphaMode('MASK');
+          mat.setAlphaCutoff(Math.max(matInfo?.alphaCutoff ?? 0.01, 0.08));
+        }
+        const info = mat.getBaseColorTextureInfo();
+        if (info) {
+          info.setTexCoord(0);
+          info.setWrapS(GLTF_CLAMP_TO_EDGE);
+          info.setWrapT(GLTF_CLAMP_TO_EDGE);
+        }
+        gltfMatCache.set(matKey, mat);
+        return mat;
+      }
+    }
+
     if (unit0 && hasUv0 && baseSubTile.mode !== 'white') {
       const baseRes = await getGltfTex(unit0.textureId, baseSubTile);
       if (baseRes) {
         mat.setBaseColorTexture(baseRes.tex);
+        if (mat.getAlphaMode() === 'OPAQUE' && hasTransparentPixels(baseRes.raw)) {
+          mat.setAlphaMode('MASK');
+          mat.setAlphaCutoff(Math.max(matInfo?.alphaCutoff ?? 0.01, 0.08));
+        }
         const info = mat.getBaseColorTextureInfo();
         if (info) {
           info.setTexCoord(0);
@@ -486,12 +719,16 @@ export async function convertS3mTileToGlb(
     return mat;
   };
 
+  const asBuf = (a: ArrayBufferView): TypedArray => a as unknown as TypedArray;
   let totalTriangles = 0;
   let totalVertices = 0;
   let subAtlasSplits = 0;
-  const mesh = doc.createMesh('TileMesh');
+  let instancedMeshes = 0;
+  let totalInstances = 0;
 
-  for (const item of prepared) {
+  // 1. Emit static primitives into root mesh
+  const staticMesh = doc.createMesh('TileMesh');
+  for (const item of staticPreps) {
     const centered = applyRtcCentering(
       item.posYUpF64,
       rtcCenter[0] !== 0 || rtcCenter[1] !== 0 || rtcCenter[2] !== 0
@@ -511,9 +748,7 @@ export async function convertS3mTileToGlb(
       ...(item.secTexCoordZ ? { secTexCoordZ: item.secTexCoordZ } : {}),
     });
 
-    if (buckets.length > 1) {
-      subAtlasSplits += buckets.length - 1;
-    }
+    if (buckets.length > 1) subAtlasSplits += buckets.length - 1;
 
     for (const bucket of buckets) {
       const vc = bucket.positions.length / 3;
@@ -526,13 +761,12 @@ export async function convertS3mTileToGlb(
         bucket.bakeSubTile,
         !!bucket.uv0,
         !!bucket.uv1,
+        uvsAlignedUnitRange(bucket.uv0, bucket.uv1),
       );
 
       const gltfPrim = doc.createPrimitive().setMaterial(gltfMat);
-      const asBuf = (a: ArrayBufferView): TypedArray => a as unknown as TypedArray;
       gltfPrim.setAttribute('POSITION', doc.createAccessor().setType('VEC3').setArray(asBuf(bucket.positions)).setBuffer(buffer));
       gltfPrim.setAttribute('NORMAL', doc.createAccessor().setType('VEC3').setArray(asBuf(normals)).setBuffer(buffer));
-
       if (bucket.uv0) {
         gltfPrim.setAttribute('TEXCOORD_0', doc.createAccessor().setType('VEC2').setArray(asBuf(bucket.uv0)).setBuffer(buffer));
       }
@@ -542,30 +776,149 @@ export async function convertS3mTileToGlb(
       if (bucket.colors && !isAllWhiteVertexColor(bucket.colors)) {
         gltfPrim.setAttribute('COLOR_0', doc.createAccessor().setType('VEC4').setArray(asBuf(bucket.colors)).setBuffer(buffer));
       }
-      if (bucket.batchIds) {
-        const hasValidBatch = bucket.batchIds.some((v) => v >= 0);
-        if (hasValidBatch) {
-          gltfPrim.setAttribute(
-            '_FEATURE_ID_0',
-            doc.createAccessor().setType('SCALAR').setArray(asBuf(bucket.batchIds)).setBuffer(buffer),
-          );
-        }
+      if (bucket.batchIds && bucket.batchIds.some((v) => v >= 0)) {
+        gltfPrim.setAttribute('_FEATURE_ID_0', doc.createAccessor().setType('SCALAR').setArray(asBuf(bucket.batchIds)).setBuffer(buffer));
       }
 
       const idxArray = vc <= 65535 ? new Uint16Array(bucket.indices) : bucket.indices;
       gltfPrim.setIndices(doc.createAccessor().setType('SCALAR').setArray(asBuf(idxArray)).setBuffer(buffer));
-      mesh.addPrimitive(gltfPrim);
+      staticMesh.addPrimitive(gltfPrim);
 
       totalVertices += vc;
       totalTriangles += Math.floor(bucket.indices.length / 3);
     }
   }
-
-  if (mesh.listPrimitives().length > 0) {
-    rootNode.setMesh(mesh);
+  if (staticMesh.listPrimitives().length > 0) {
+    rootNode.setMesh(staticMesh);
+  } else {
+    staticMesh.dispose();
   }
 
-  const io = new WebIO();
+  // 2. Emit GPU-instanced primitives via EXT_mesh_gpu_instancing
+  if (instancedPreps.length > 0) {
+    const instExt = doc.createExtension(EXTMeshGPUInstancing);
+    for (let idx = 0; idx < instancedPreps.length; idx++) {
+      const item = instancedPreps[idx]!;
+      const instMesh = doc.createMesh(`InstMesh_${idx}`);
+      const buckets = splitTrianglesByTexCoordZ({
+        positions: item.localPosYUp,
+        ...(item.localNormYUp ? { normals: item.localNormYUp } : {}),
+        ...(item.uv0 ? { uv0: item.uv0 } : {}),
+        ...(item.uv1 ? { uv1: item.uv1 } : {}),
+        ...(item.colors ? { colors: item.colors } : {}),
+        indices: item.indices,
+        ...(item.texCoordZ ? { texCoordZ: item.texCoordZ } : {}),
+        ...(item.secTexCoordZ ? { secTexCoordZ: item.secTexCoordZ } : {}),
+      });
+
+      let meshTris = 0;
+      let meshVerts = 0;
+      for (const bucket of buckets) {
+        const vc = bucket.positions.length / 3;
+        if (vc === 0 || bucket.indices.length < 3) continue;
+        const normals = bucket.normals ?? computeSmoothNormals(bucket.positions, bucket.indices);
+        const gltfMat = await getGltfMaterial(
+          item.matInfo,
+          bucket.baseSubTile,
+          bucket.bakeSubTile,
+          !!bucket.uv0,
+          !!bucket.uv1,
+          uvsAlignedUnitRange(bucket.uv0, bucket.uv1),
+        );
+        const gltfPrim = doc.createPrimitive().setMaterial(gltfMat);
+        gltfPrim.setAttribute('POSITION', doc.createAccessor().setType('VEC3').setArray(asBuf(bucket.positions)).setBuffer(buffer));
+        gltfPrim.setAttribute('NORMAL', doc.createAccessor().setType('VEC3').setArray(asBuf(normals)).setBuffer(buffer));
+        if (bucket.uv0) {
+          gltfPrim.setAttribute('TEXCOORD_0', doc.createAccessor().setType('VEC2').setArray(asBuf(bucket.uv0)).setBuffer(buffer));
+        }
+        if (bucket.uv1) {
+          gltfPrim.setAttribute('TEXCOORD_1', doc.createAccessor().setType('VEC2').setArray(asBuf(bucket.uv1)).setBuffer(buffer));
+        }
+        if (bucket.colors && !isAllWhiteVertexColor(bucket.colors)) {
+          gltfPrim.setAttribute('COLOR_0', doc.createAccessor().setType('VEC4').setArray(asBuf(bucket.colors)).setBuffer(buffer));
+        }
+        const idxArray = vc <= 65535 ? new Uint16Array(bucket.indices) : bucket.indices;
+        gltfPrim.setIndices(doc.createAccessor().setType('SCALAR').setArray(asBuf(idxArray)).setBuffer(buffer));
+        instMesh.addPrimitive(gltfPrim);
+        meshVerts += vc;
+        meshTris += Math.floor(bucket.indices.length / 3);
+      }
+
+      if (instMesh.listPrimitives().length === 0) continue;
+
+      const count = item.instanceWorldYUp.length;
+      const translations = new Float32Array(count * 3);
+      const rotations = new Float32Array(count * 4);
+      const scales = new Float32Array(count * 3);
+
+      for (let i = 0; i < count; i++) {
+        const m = item.instanceWorldYUp[i]!;
+        const shifted: Mat4 = [
+          m[0], m[1], m[2], m[3],
+          m[4], m[5], m[6], m[7],
+          m[8], m[9], m[10], m[11],
+          m[12] - rtcCenter[0], m[13] - rtcCenter[1], m[14] - rtcCenter[2], m[15],
+        ];
+        const trs = decomposeMat4Trs(shifted);
+        translations[i * 3] = trs.translation[0];
+        translations[i * 3 + 1] = trs.translation[1];
+        translations[i * 3 + 2] = trs.translation[2];
+        rotations[i * 4] = trs.rotation[0];
+        rotations[i * 4 + 1] = trs.rotation[1];
+        rotations[i * 4 + 2] = trs.rotation[2];
+        rotations[i * 4 + 3] = trs.rotation[3];
+        scales[i * 3] = trs.scale[0];
+        scales[i * 3 + 1] = trs.scale[1];
+        scales[i * 3 + 2] = trs.scale[2];
+      }
+
+      const batch = instExt
+        .createInstancedMesh()
+        .setAttribute('TRANSLATION', doc.createAccessor().setType('VEC3').setArray(asBuf(translations)).setBuffer(buffer))
+        .setAttribute('ROTATION', doc.createAccessor().setType('VEC4').setArray(asBuf(rotations)).setBuffer(buffer))
+        .setAttribute('SCALE', doc.createAccessor().setType('VEC3').setArray(asBuf(scales)).setBuffer(buffer));
+
+      if (item.instanceBatchIds && item.instanceBatchIds.length === count) {
+        batch.setAttribute(
+          '_FEATURE_ID_0',
+          doc.createAccessor().setType('SCALAR').setArray(asBuf(item.instanceBatchIds)).setBuffer(buffer),
+        );
+      }
+
+      const instNode = doc.createNode(`InstNode_${idx}`).setMesh(instMesh).setExtension('EXT_mesh_gpu_instancing', batch);
+      rootNode.addChild(instNode);
+
+      instancedMeshes++;
+      totalInstances += count;
+      totalVertices += meshVerts;
+      totalTriangles += meshTris * count;
+    }
+  }
+
+  // 3. Optional KTX2 extension registration & geometry compression (Quantize / MeshOpt)
+  if (usesKtx2) {
+    doc.createExtension(KHRTextureBasisu).setRequired(true);
+  }
+
+  if (meshCompression === 'quantize' || meshCompression === 'meshopt') {
+    await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
+  }
+
+  const io = new WebIO().registerExtensions([
+    EXTMeshGPUInstancing,
+    KHRMeshQuantization,
+    EXTMeshoptCompression,
+    KHRTextureBasisu,
+  ]);
+
+  if (meshCompression === 'meshopt') {
+    await MeshoptEncoder.ready;
+    doc.createExtension(EXTMeshoptCompression).setRequired(true).setEncoderOptions({
+      method: EXTMeshoptCompression.EncoderMethod.QUANTIZE,
+    });
+    io.registerDependencies({ 'meshopt.encoder': MeshoptEncoder });
+  }
+
   const glb = await io.writeBinary(doc);
 
   return {
@@ -573,14 +926,25 @@ export async function convertS3mTileToGlb(
     enuBounds,
     triangleCount: totalTriangles,
     vertexCount: totalVertices,
+    instancedMeshes,
+    totalInstances,
     smIds: Array.from(smIdSet).sort((a, b) => a - b),
     subAtlasSplits,
     texturesEncoded,
+    repairedPrimitives,
   };
 }
 
-/** Read a binary GLB buffer back into a @gltf-transform Document (used by verifier & tests). */
+/** Read a binary GLB buffer back into a @gltf-transform Document (with M2 extensions & MeshOpt decoder). */
 export async function readGlbDocument(glb: Uint8Array): Promise<Document> {
-  const io = new WebIO();
+  await MeshoptDecoder.ready;
+  const io = new WebIO()
+    .registerExtensions([
+      EXTMeshGPUInstancing,
+      KHRMeshQuantization,
+      EXTMeshoptCompression,
+      KHRTextureBasisu,
+    ])
+    .registerDependencies({ 'meshopt.decoder': MeshoptDecoder });
   return io.readBinary(glb);
 }

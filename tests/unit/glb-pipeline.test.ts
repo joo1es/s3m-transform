@@ -230,4 +230,70 @@ describe('S3M tile -> glTF 2.0 GLB writer', () => {
     await convertS3mTileToGlb(tile, probeCodec, { textureFormat: 'png' });
     expect(capturedTopLeftR).toBe(255);
   });
+
+  test('promotes S3M alphaMode=opaque to glTF MASK when base texture contains transparent cutout pixels', async () => {
+    const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+    const idx = new Uint16Array([0, 1, 2]);
+    // 2x2 RGBA with alpha=0 transparent hole in pixel 0 and opaque bar in pixel 1
+    const cutoutRgba = new Uint8Array([
+      0, 0, 0, 0,
+      200, 200, 200, 255,
+      200, 200, 200, 255,
+      0, 0, 0, 0,
+    ]);
+    const tile: ParsedTile = {
+      version: 3.0,
+      compressedType: 0,
+      options: 0,
+      groupNode: {
+        pageLods: [{
+          rangeValue: 0,
+          rangeMode: 2,
+          boundingSphere: { center: { x: 0.5, y: 0.5, z: 0 }, radius: 1 },
+          childTile: '',
+          geodes: [{ matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], skeletonNames: ['railing'] }],
+        }],
+      },
+      geoPackage: {
+        railing: {
+          name: 'railing',
+          vertexPackage: {
+            verticesCount: 3,
+            vertexAttributes: [
+              { semantic: 'position', data: new Uint8Array(pos.buffer), components: 3, stride: 12, offsetInBytes: 0, dtype: 'f32' },
+              { semantic: 'uv', data: new Uint8Array(uv.buffer), components: 2, stride: 8, offsetInBytes: 0, dtype: 'f32' },
+            ],
+            attrLocation: { position: 0, uv: 1 },
+            instanceCount: 0,
+            instanceMode: 0,
+            instanceIndex: -1,
+          },
+          indexPackages: [{ indexCount: 3, indexType: 0, useIndex: 1, primitiveType: 4, indices: new Uint8Array(idx.buffer), passNames: ['m_opaque'] }],
+        },
+      },
+      textures: {
+        t_cut: { code: 't_cut', level: 1, width: 2, height: 2, compressType: 0, pixelFormat: 28, data: cutoutRgba },
+      },
+      materials: {
+        material: [{
+          material: {
+            id: 'm_opaque',
+            alphaMode: 'opaque',
+            alphaCutoff: 0.01,
+            textureunitstates: [{ textureunitstate: { id: 't_cut' } }],
+          },
+        }],
+      },
+      pickInfo: {},
+      bytesRead: 0,
+      bytesTotal: 0,
+    };
+
+    const res = await convertS3mTileToGlb(tile, stubCodec, { textureFormat: 'png' });
+    const doc = await readGlbDocument(res.glb);
+    const mat = doc.getRoot().listMaterials()[0]!;
+    expect(mat.getAlphaMode()).toBe('MASK');
+    expect(mat.getAlphaCutoff()).toBeGreaterThanOrEqual(0.08);
+  });
 });

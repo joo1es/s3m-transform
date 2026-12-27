@@ -8,6 +8,16 @@ export {
   type DecompressFn,
 } from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBParser.js';
 export {
+  parseS3MBlock,
+  parseS3MBlockTextureFile,
+  expandTexblockRequestNames,
+  composeLeafAtlas,
+  rebuildBlockTextureState,
+  type S3MBlockTile,
+  type S3MBlockAtlasImage,
+  type LeafSprite,
+} from '../../../../../s3m-maplibre/packages/s3m-three/dist/core/S3MBlockParser.js';
+export {
   assembleTileGeometry,
   type AssembleOptions,
   type PrimitiveData,

@@ -42,3 +42,10 @@ export {
   type LodNodeError,
   type S3mRangeInput,
 } from './lod.ts';
+export {
+  composeMat4Trs,
+  decomposeMat4Trs,
+  s3mRowMajor3x4ToMat4,
+  type Quat4,
+  type TrsTransform,
+} from './trs.ts';

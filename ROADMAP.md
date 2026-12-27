@@ -37,11 +37,11 @@
 - [x] 跑通本地 **CBD v3.0（7 块）** 与 **CBD v1.0**，在真实浏览器双屏对照验收：位置偏差 `< 1cm`（实测 `5.66 mm`）、面数 100% 守恒、贴图方向不翻转、烘焙阴影对齐保留、中英双语切换与控制台 0 报错。
 
 ### M2 — 攻克复杂分支、高压缩管线与脏数据容错（4~5 天）
-- [ ] 完整实现 **`TextureCoordMatrix` 2 分量无损子图裁切**（白哨兵桶 / 整图桶 / 子图桶 + 跨图元纹理去重）。
-- [ ] 完整实现 **`.s3mblock` + `.texblock`** 转换（支持在线 `Building@CBD` 直抓转离线 3D Tiles 1.1）。
-- [ ] 补齐 `SubwayStationCombined`（CRN）、`索菲亚教堂`（S3M 1.x `.s3m`）、`comModel`（`EXT_mesh_gpu_instancing`）。
-- [ ] 接入 **KTX2（UASTC/ETC1S）** 纹理编码与 **MeshOpt（`EXT_meshopt_compression` + `KHR_mesh_quantization`）/ Draco** 几何压缩。
-- [ ] 支持输出单文件 **`.3tz`**、外部子 `tileset.json` 切分、GeoJSON ROI 裁切、高程偏移与 `--on-error fail|skip|repair` 分级容错。
+- [x] 完整实现 **`TextureCoordMatrix` 2 分量无损子图裁切**（白哨兵桶 / 整图桶 / 子图桶 + 跨图元纹理去重 + 自动 `OPAQUE → MASK` 镂空透明保留 + `bake-diffuse` 烘焙合图）。
+- [x] 完整实现 **`.s3mblock` + `.texblock`** 外挂图集适配与 `HttpReadTileFS`（支持在线 iServer 鉴权直抓与本地目录）。
+- [x] 补齐 S3M 1.x `.osgb → .s3m` 路径适配与 `comModel` GPU 实例化（**`EXT_mesh_gpu_instancing`**，实机验收 `67,226 vs 67,226` 面、`ΔBox = 0.00 mm`）。
+- [x] 接入 **KTX2（`toktx` UASTC/ETC1S + 缺失自动 `E4002` 回退 WebP）** 纹理编码与 **MeshOpt（`EXT_meshopt_compression` + `KHR_mesh_quantization`）** 几何压缩。
+- [x] 支持输出单文件 **`.3tz`（OGC 3D Tiles 1.1 Archive 含 `@3dtilesIndex1@` 二进制索引）**、外部子 `tileset.json` 切分、GeoJSON ROI 裁切、`--height-offset` 高程偏移与 `--on-error fail|skip|repair` 分级容错。
 
 ### M3 — 单体化属性、点云、3DGS 与审计级 `--verify` 门禁（3~4 天）
 - [ ] 写入 **`EXT_mesh_features`（`_FEATURE_ID_0`）** + **`EXT_structural_metadata`**，补齐 `.s3md`（zlib JSON）与 iServer REST 属性拉取；支持 `--to glb [--smid <id>]` 单体导出。

@@ -80,3 +80,43 @@ export function flipRawImageY(src: RawImage): RawImage {
   }
   return { width: src.width, height: src.height, rgba: out, hasAlpha: src.hasAlpha };
 }
+
+/**
+ * Pixel-multiply a base diffuse RGBA image with a baked shadow/lightmap image (with bilinear sampling
+ * if dimensions differ). Used by `--bake-mode bake-diffuse` when UV0 and UV1 are aligned in [0,1].
+ */
+export function compositeMultiplyBake(base: RawImage, bake: RawImage): RawImage {
+  const w = base.width;
+  const h = base.height;
+  const out = new Uint8Array(w * h * 4);
+  const bw = bake.width;
+  const bh = bake.height;
+  const srcA = base.rgba;
+  const srcB = bake.rgba;
+
+  for (let y = 0; y < h; y++) {
+    const by = Math.min(bh - 1, Math.floor(((y + 0.5) * bh) / h));
+    for (let x = 0; x < w; x++) {
+      const bx = Math.min(bw - 1, Math.floor(((x + 0.5) * bw) / w));
+      const o = (y * w + x) * 4;
+      const bo = (by * bw + bx) * 4;
+      out[o] = Math.round((srcA[o]! * srcB[bo]!) / 255);
+      out[o + 1] = Math.round((srcA[o + 1]! * srcB[bo + 1]!) / 255);
+      out[o + 2] = Math.round((srcA[o + 2]! * srcB[bo + 2]!) / 255);
+      out[o + 3] = srcA[o + 3]!;
+    }
+  }
+  return { width: w, height: h, rgba: out, hasAlpha: base.hasAlpha };
+}
+
+/**
+ * Scan actual RGBA8 alpha channel to detect transparent cutout pixels (alpha < threshold).
+ * Essential because SuperMap S3M v3.0 often writes `alphaMode: "opaque"` even on DXT5 cutout railings/grates.
+ */
+export function hasTransparentPixels(img: RawImage, threshold = 250): boolean {
+  const rgba = img.rgba;
+  for (let i = 3; i < rgba.length; i += 4) {
+    if (rgba[i]! < threshold) return true;
+  }
+  return false;
+}

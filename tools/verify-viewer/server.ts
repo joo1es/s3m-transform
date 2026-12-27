@@ -10,6 +10,8 @@ const MOUNTS: Array<{ prefix: string; dir: string }> = [
   { prefix: '/tiles-v3/', dir: path.join(REPO_ROOT, 'out-cbd-v3') },
   { prefix: '/s3m-v1/', dir: path.join(S3M_SPEC_ROOT, 'S3M_SDK/S3M_JS/data/CBD') },
   { prefix: '/tiles-v1/', dir: path.join(REPO_ROOT, 'out-cbd-v1') },
+  { prefix: '/s3m-com/', dir: path.join(S3M_MAPLIBRE_ROOT, 'demo/data/comModel') },
+  { prefix: '/tiles-com/', dir: path.join(REPO_ROOT, 'out-commodel') },
   { prefix: '/vendor/three/', dir: path.join(S3M_MAPLIBRE_ROOT, 'node_modules/three') },
   { prefix: '/vendor/s3m-three/', dir: path.join(S3M_MAPLIBRE_ROOT, 'packages/s3m-three/dist') },
 ];

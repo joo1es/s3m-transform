@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@s3m-transform/core": "workspace:*",
-    "sharp": "^0.34.1"
+    "sharp": "0.34.5"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

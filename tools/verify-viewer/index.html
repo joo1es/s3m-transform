@@ -58,6 +58,7 @@
       <select id="dataset-select">
         <option value="v3">CBD v3.0 (7 Tiles / Sub-Atlas + Bake)</option>
         <option value="v1">CBD v1.0 (Classic Dual-Tex Bake)</option>
+        <option value="com">comModel (GPU Instancing / 106 Instanced)</option>
       </select>
       <select id="lod-select">
         <option value="leaves">Finest Leaves (最细叶子层)</option>
@@ -107,6 +108,7 @@
         lodRoot: '最粗根瓦片 (Root Tile)',
         dsV3: 'CBD v3.0（7 块完整树 / 子图集 + 烘焙阴影）',
         dsV1: 'CBD v1.0（经典双纹理烘焙阴影）',
+        dsCom: 'comModel（GPU 实例化构件 / EXT_mesh_gpu_instancing）',
         langBtn: 'EN',
       },
       en: {
@@ -123,6 +125,7 @@
         lodRoot: 'Root Tile',
         dsV3: 'CBD v3.0 (7 Tiles / Sub-Atlas + Bake)',
         dsV1: 'CBD v1.0 (Classic Dual-Tex Bake)',
+        dsCom: 'comModel (GPU Instancing / EXT_mesh_gpu_instancing)',
         langBtn: '中文',
       },
     };
@@ -148,6 +151,7 @@
       const dsSel = document.getElementById('dataset-select');
       dsSel.options[0].textContent = d.dsV3;
       dsSel.options[1].textContent = d.dsV1;
+      dsSel.options[2].textContent = d.dsCom;
       const lodSel = document.getElementById('lod-select');
       lodSel.options[0].textContent = d.lodLeaves;
       lodSel.options[1].textContent = d.lodRoot;
@@ -218,12 +222,13 @@
     leftVP.controls.addEventListener('change', () => syncCam(leftVP, rightVP));
     rightVP.controls.addEventListener('change', () => syncCam(rightVP, leftVP));
 
-    function setCameraPreset(name, center) {
+    function setCameraPreset(name, center, radius = 160) {
       const cx = center.x, cy = center.y, cz = center.z;
+      const r = Math.max(radius, 8);
       const presets = {
-        overview: { pos: [cx + 210, cy + 170, cz + 240], target: [cx, cy, cz] },
-        plaza:    { pos: [cx - 40, cy + 160, cz + 150], target: [cx, cy - 30, cz] },
-        closeup:  { pos: [cx + 75, cy + 65, cz + 95], target: [cx - 10, cy + 25, cz - 15] },
+        overview: { pos: [cx + r * 1.35, cy + r * 1.05, cz + r * 1.5], target: [cx, cy, cz] },
+        plaza:    { pos: [cx - r * 0.25, cy + r * 1.0, cz + r * 0.95], target: [cx, cy - r * 0.18, cz] },
+        closeup:  { pos: [cx + r * 0.45, cy + r * 0.4, cz + r * 0.6], target: [cx - r * 0.06, cy + r * 0.15, cz - r * 0.09] },
       };
       const p = presets[name] || presets.overview;
       leftVP.camera.position.set(...p.pos);
@@ -236,8 +241,9 @@
     }
 
     let lastCenter = new THREE.Vector3(-40, 40, -130);
+    let lastRadius = 160;
     document.querySelectorAll('[data-cam]').forEach((btn) => {
-      btn.addEventListener('click', () => setCameraPreset(btn.dataset.cam, lastCenter));
+      btn.addEventListener('click', () => setCameraPreset(btn.dataset.cam, lastCenter, lastRadius));
     });
 
     function clearGroup(group) {
@@ -253,7 +259,9 @@
         if (n.isMesh && n.geometry) {
           meshes++;
           const idx = n.geometry.index;
-          tris += idx ? idx.count / 3 : (n.geometry.attributes.position?.count ?? 0) / 3;
+          const base = idx ? idx.count / 3 : (n.geometry.attributes.position?.count ?? 0) / 3;
+          const mult = n.isInstancedMesh ? (n.count || 1) : 1;
+          tris += base * mult;
         }
       });
       return { meshes, tris: Math.round(tris) };
@@ -276,6 +284,10 @@
       v1: {
         s3mBase: '/s3m-v1/',
         tilesBase: '/tiles-v1/',
+      },
+      com: {
+        s3mBase: '/s3m-com/',
+        tilesBase: '/tiles-com/',
       },
     };
 
@@ -323,10 +335,20 @@
       }
 
       // 2. Load Right (Converted 3D Tiles 1.1 GLBs)
+      const maxAniso = rightVP.renderer.capabilities.getMaxAnisotropy();
       const gltfScenes = [];
       for (const uri of glbUris) {
         const gltf = await gltfLoader.loadAsync(ds.tilesBase + uri);
         if (gen !== loadGen) return;
+        gltf.scene.traverse((obj) => {
+          if (obj.isMesh && obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const m of mats) {
+              if (m.map) m.map.anisotropy = maxAniso;
+              if (m.aoMap) m.aoMap.anisotropy = maxAniso;
+            }
+          }
+        });
         gltfScenes.push(gltf.scene);
       }
 
@@ -355,7 +377,9 @@
       document.getElementById('status-main').innerHTML = `<span class="ok">QA READY</span> — ${dsKey.toUpperCase()} (${lodKey}) | ${glbUris.length} GLB tile(s)`;
 
       lastCenter = rightBox.getCenter(new THREE.Vector3());
-      setCameraPreset('overview', lastCenter);
+      const sphere = rightBox.getBoundingSphere(new THREE.Sphere());
+      lastRadius = sphere.radius || 160;
+      setCameraPreset('overview', lastCenter, lastRadius);
 
       window.__QA_STATE__ = {
         dataset: dsKey,

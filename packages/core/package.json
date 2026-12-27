@@ -12,7 +12,9 @@
   },
   "dependencies": {
     "@gltf-transform/core": "^4.1.0",
-    "@gltf-transform/extensions": "^4.1.0"
+    "@gltf-transform/extensions": "^4.1.0",
+    "@gltf-transform/functions": "^4.1.0",
+    "meshoptimizer": "^0.23.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

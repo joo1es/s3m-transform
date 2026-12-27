@@ -13,5 +13,8 @@
   "devDependencies": {
     "@types/bun": "latest",
     "typescript": "^5.8.2"
+  },
+  "overrides": {
+    "sharp": "0.34.5"
   }
 }
