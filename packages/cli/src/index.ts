@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import {
   Archive3tzTileFS,
   HttpReadTileFS,
+  convert3dTilesToS3m,
   convertS3mTo3dTiles,
   createTranslator,
   exportS3mToGlb,
@@ -184,7 +185,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ? '3tz'
       : outputPath.toLowerCase().endsWith('.glb')
         ? 'glb'
-        : '3dtiles')
+        : inputPath.toLowerCase().endsWith('tileset.json') || outputPath.toLowerCase().endsWith('.scp')
+          ? 's3m'
+          : '3dtiles')
   ).toLowerCase();
   const textureFormat = (getFlagValue(argv, '--texture') ?? 'webp') as TargetTextureFormat;
   const quality = Number(getFlagValue(argv, '--quality') ?? '90');
@@ -215,6 +218,40 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     locale,
     onWarning: (d) => codecWarnings.push(d),
   });
+
+  if (toFormat === 's3m') {
+    if (format === 'text') {
+      console.log(tr('cli.status.starting', { direction: '3D Tiles 1.0/1.1 -> S3M v3.01' }));
+    }
+    const scpName = absOutput.toLowerCase().endsWith('.scp') ? path.basename(absOutput) : 'config.scp';
+    const outDir = absOutput.toLowerCase().endsWith('.scp') ? path.dirname(absOutput) : absOutput;
+    const rev = await convert3dTilesToS3m({
+      inputFs,
+      outputFs: new NodeTileFS(outDir),
+      tilesetPath: configRel,
+      scpFilename: scpName,
+      imageCodec: codec,
+      deflate: (d) => new Uint8Array(deflateSync(d)),
+      locale,
+      textureQuality: Number.isFinite(quality) ? quality : 90,
+      concurrency: Number.isFinite(concurrency) ? concurrency : 4,
+    });
+    if (format === 'json') {
+      console.log(JSON.stringify(rev, null, 2));
+    } else {
+      console.log(
+        tr('cli.status.completed', {
+          tiles: rev.tilesConverted,
+          elapsedSec: (rev.elapsedMs / 1000).toFixed(2),
+          ratio: '1.00',
+        }),
+      );
+      console.log(
+        `  Output: ${path.join(outDir, rev.scpPath)} | Triangles: ${rev.totalTriangles} | Instanced: ${rev.totalInstancedMeshes} (${rev.totalInstances} inst) | SmIDs: ${rev.uniqueSmIds.length}`,
+      );
+    }
+    return 0;
+  }
 
   if (toFormat === 'glb') {
     if (format === 'text') {

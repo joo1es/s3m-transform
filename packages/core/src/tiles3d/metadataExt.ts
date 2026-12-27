@@ -238,3 +238,114 @@ export function attachStructuralMetadataToGlb(
 
   return out;
 }
+
+export interface ExtractedStructuralMetadata {
+  readonly featureIndexToSmid: readonly number[];
+  readonly attributes: AttributeTableMap;
+}
+
+/**
+ * Extract OGC 3D Tiles 1.1 `EXT_structural_metadata` binary property tables (SmID + business properties)
+ * directly from a GLB binary buffer.
+ */
+export function extractStructuralMetadataFromGlb(glb: Uint8Array): ExtractedStructuralMetadata {
+  const empty: ExtractedStructuralMetadata = { featureIndexToSmid: [], attributes: new Map() };
+  if (glb.byteLength < 20) return empty;
+  const dv = new DataView(glb.buffer, glb.byteOffset, glb.byteLength);
+  if (dv.getUint32(0, true) !== 0x46546c67) return empty;
+
+  const jsonChunkLen = dv.getUint32(12, true);
+  const jsonStart = 20;
+  const jsonEnd = jsonStart + jsonChunkLen;
+  if (jsonEnd > glb.byteLength) return empty;
+
+  interface TextDecoderCtor {
+    new (label?: string): { decode(input?: Uint8Array): string };
+  }
+  const TD = (globalThis as unknown as { TextDecoder: TextDecoderCtor }).TextDecoder;
+  const root = JSON.parse(new TD('utf-8').decode(glb.subarray(jsonStart, jsonEnd)).trimEnd()) as GltfRootJson;
+  const ext = root.extensions?.EXT_structural_metadata as
+    | {
+        schema?: {
+          classes?: Record<string, { properties?: Record<string, { type: string; componentType?: string }> }>;
+        };
+        propertyTables?: Array<{
+          class: string;
+          count: number;
+          properties?: Record<string, { values: number; stringOffsets?: number }>;
+        }>;
+      }
+    | undefined;
+  const table = ext?.propertyTables?.[0];
+  if (!table || !table.properties || table.count <= 0) return empty;
+
+  let binBytes: Uint8Array = new Uint8Array(0);
+  if (jsonEnd + 8 <= glb.byteLength && dv.getUint32(jsonEnd + 4, true) === 0x004e4942) {
+    const binLen = dv.getUint32(jsonEnd, true);
+    binBytes = glb.subarray(jsonEnd + 8, jsonEnd + 8 + binLen);
+  }
+  const bvs = root.bufferViews ?? [];
+  const sliceBv = (idx: number): Uint8Array | null => {
+    const bv = bvs[idx];
+    if (!bv) return null;
+    const off = bv.byteOffset ?? 0;
+    if (off + bv.byteLength > binBytes.byteLength) return null;
+    return binBytes.subarray(off, off + bv.byteLength);
+  };
+
+  const classProps = ext?.schema?.classes?.[table.class]?.properties ?? {};
+  const count = table.count;
+  const decodedCols = new Map<string, FeatureAttributeValue[]>();
+
+  for (const [propName, propRef] of Object.entries(table.properties)) {
+    const valBytes = sliceBv(propRef.values);
+    if (!valBytes) continue;
+    const spec = classProps[propName];
+    const type = spec?.type ?? 'SCALAR';
+    const comp = spec?.componentType ?? 'INT32';
+    const vals: FeatureAttributeValue[] = [];
+
+    if (type === 'STRING' && typeof propRef.stringOffsets === 'number') {
+      const offBytes = sliceBv(propRef.stringOffsets);
+      if (!offBytes) continue;
+      const offDv = new DataView(offBytes.buffer, offBytes.byteOffset, offBytes.byteLength);
+      const td = new TD('utf-8');
+      for (let i = 0; i < count; i++) {
+        const s0 = offDv.getUint32(i * 4, true);
+        const s1 = offDv.getUint32((i + 1) * 4, true);
+        vals.push(td.decode(valBytes.subarray(s0, s1)));
+      }
+    } else if (type === 'SCALAR') {
+      const valDv = new DataView(valBytes.buffer, valBytes.byteOffset, valBytes.byteLength);
+      for (let i = 0; i < count; i++) {
+        if (comp === 'FLOAT64') vals.push(valDv.getFloat64(i * 8, true));
+        else if (comp === 'FLOAT32') vals.push(valDv.getFloat32(i * 4, true));
+        else if (comp === 'UINT32') vals.push(valDv.getUint32(i * 4, true));
+        else if (comp === 'INT16') vals.push(valDv.getInt16(i * 2, true));
+        else if (comp === 'UINT16') vals.push(valDv.getUint16(i * 2, true));
+        else vals.push(valDv.getInt32(i * 4, true));
+      }
+    }
+    if (vals.length === count) decodedCols.set(propName, vals);
+  }
+
+  const smidCol = decodedCols.get('SmID') ?? decodedCols.get('smid') ?? decodedCols.get('id');
+  const featureIndexToSmid: number[] = new Array(count);
+  const attributes: AttributeTableMap = new Map();
+
+  for (let i = 0; i < count; i++) {
+    const raw = smidCol ? Number(smidCol[i]) : i;
+    const smid = Number.isFinite(raw) ? Math.round(raw) : i;
+    featureIndexToSmid[i] = smid;
+    const row: Record<string, FeatureAttributeValue> = {};
+    for (const [colName, colVals] of decodedCols) {
+      if (colName === 'SmID') continue;
+      row[colName] = colVals[i]!;
+    }
+    if (Object.keys(row).length > 0) {
+      attributes.set(smid, row);
+    }
+  }
+
+  return { featureIndexToSmid, attributes };
+}

@@ -57,11 +57,14 @@
 - [x] 实现 `s3m-transform studio` 本地服务模式：将离线 Web 工作台内嵌至 CLI，自动连接原生多核后端，实现零 Electron 臃肿的桌面级体验。
 
 ### M5 — 反向转换：3D Tiles 1.0 / 1.1 → S3M v3.01（4~5 天）
-- [ ] 实现 `Tiles3DReader`（1.1 `.glb` + 1.0 `.b3dm`/`.i3dm`/`.pnts`）→ `TileIR`。
-- [ ] 实现 `S3MBWriter`（标准 S3M v3.01 `.s3mb` + `.scp` + `.s3md`，支持 MeshOpt 压缩与 OBB）。
-- [ ] 双向往返回归测试：`CBD S3M → 3D Tiles 1.1 → S3M v3.01`，喂给 `s3m-three` 实机双屏渲染对比，确保往返零几何/位置/单体/贴图漂移。
+- [x] 实现 `Tiles3DReader`（1.1 `.glb` + 1.0 `.b3dm`/`.i3dm`/`.pnts`，支持 `EXT_mesh_gpu_instancing` / `EXT_meshopt_compression` / `KHR_mesh_quantization` / `EXT_structural_metadata`）→ Z-up ENU 中间表示。
+- [x] 实现 `S3MBWriter`（标准 S3M v3.01 `.s3mb` + `.scp` + `.s3md`，支持 WebP / PF_RGBA8 镂空透明、PBR + 烘焙 AO、GPU 实例化 `instanceMode=16`、单体 `pickInfo` 与权威 OBB）。
+- [x] 双向往返回归测试：`CBD S3M → 3D Tiles 1.1 → S3M v3.01` 与 `comModel` GPU 实例化往返全部通过，喂给 `s3m-three` 实机双屏渲染对比验收（`ΔBox = 0.00 mm`、面数 `4815 vs 4815`、贴图/阴影/透明/单体 0 漂移）。
 
-### M6 — 单文件二进制交付、性能基准与开源发布（2 天）
+### M6 — 单文件二进制交付、性能基准、预览展示与自动化发布（2 天）
 - [ ] `bun build --compile` 输出 Windows / macOS / Linux 单文件二进制（内置 CLI + Local Studio 离线前端资源）+ npm 包发布。
 - [ ] 建立性能基准门禁（瓦片/秒吞吐、峰值内存上限、体积压缩比、离线无外联检测）。
-- [ ] 完善中英文文档、示例配方与 GitHub Pages 在线体验版。
+- [ ] 采集并嵌入高清实机预览图至 `README.md` 与 `README.zh-CN.md`（双屏对比视口、卷帘/热力图、诊断着色器、审计报告等）。
+- [ ] 配置 GitHub Actions **GitHub Pages 自动发布**（自动构建 `packages/web/dist` 纯前端离线在线工作台并发布至 Pages）。
+- [ ] 配置 GitHub Actions **自动发版流水线**（tag 触发全量单测门禁 + 跨平台二进制打包 + GitHub Releases 自动发版 + npm 发布）。
+- [ ] 完善中英文文档与示例配方。
