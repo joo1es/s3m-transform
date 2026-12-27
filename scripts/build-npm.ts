@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '..');
@@ -63,6 +63,7 @@ const cliOutPath = path.join(CLI_DIR, 'dist/index.js');
 const cliCode = await Bun.file(cliOutPath).text();
 const stripped = cliCode.replace(/^#!.*\r?\n/, '');
 await writeFile(cliOutPath, `#!/usr/bin/env node\n${stripped}`);
+await chmod(cliOutPath, 0o755);
 
 // 2c. Emit TypeScript declarations for Core SDK -> packages/cli/dist/core.d.ts
 await mkdir(path.join(CLI_DIR, 'dist/types'), { recursive: true });

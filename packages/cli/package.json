@@ -45,7 +45,7 @@
     }
   },
   "bin": {
-    "s3m-transform": "./dist/index.js"
+    "s3m-transform": "dist/index.js"
   },
   "files": [
     "dist",
