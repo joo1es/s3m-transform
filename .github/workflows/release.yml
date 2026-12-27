@@ -37,10 +37,16 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: s3m-transform-linux-x64
-          - os: macos-latest
+            target: bun-linux-x64
+            smoke: true
+          - os: ubuntu-latest
             artifact: s3m-transform-darwin-arm64
+            target: bun-darwin-arm64
+            smoke: false
           - os: windows-latest
             artifact: s3m-transform-win-x64.exe
+            target: bun-windows-x64
+            smoke: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,8 +55,9 @@ jobs:
           bun-version: latest
       - run: bun install --frozen-lockfile
       - name: Build standalone executable with embedded Studio
-        run: bun scripts/build-binary.ts --outfile dist/${{ matrix.artifact }}
+        run: bun scripts/build-binary.ts --target ${{ matrix.target }} --outfile dist/${{ matrix.artifact }}
       - name: Smoke test binary --help
+        if: matrix.smoke
         shell: bash
         run: ./dist/${{ matrix.artifact }} --help --lang en
       - name: Generate SHA-256 checksum
