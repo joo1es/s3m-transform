@@ -13,11 +13,18 @@
       "name": "s3m-transform",
       "version": "0.1.0",
       "bin": {
-        "s3m-transform": "./src/index.ts",
+        "s3m-transform": "./dist/index.js",
       },
       "dependencies": {
-        "@s3m-transform/core": "workspace:*",
+        "@gltf-transform/core": "^4.1.0",
+        "@gltf-transform/extensions": "^4.1.0",
+        "@gltf-transform/functions": "^4.1.0",
+        "gltf-validator": "^2.0.0-dev.3.9",
+        "meshoptimizer": "^0.23.0",
         "sharp": "0.34.5",
+      },
+      "devDependencies": {
+        "@s3m-transform/core": "workspace:*",
       },
     },
     "packages/core": {

@@ -30,6 +30,20 @@
   "publishConfig": {
     "access": "public"
   },
+  "main": "./dist/core.js",
+  "types": "./dist/core.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js",
+      "default": "./dist/core.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js",
+      "default": "./dist/core.js"
+    }
+  },
   "bin": {
     "s3m-transform": "./dist/index.js"
   },
@@ -43,8 +57,15 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@s3m-transform/core": "workspace:*",
+    "@gltf-transform/core": "^4.1.0",
+    "@gltf-transform/extensions": "^4.1.0",
+    "@gltf-transform/functions": "^4.1.0",
+    "gltf-validator": "^2.0.0-dev.3.9",
+    "meshoptimizer": "^0.23.0",
     "sharp": "0.34.5"
+  },
+  "devDependencies": {
+    "@s3m-transform/core": "workspace:*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
